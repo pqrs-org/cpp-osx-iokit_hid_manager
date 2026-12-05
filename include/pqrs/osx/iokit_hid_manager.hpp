@@ -104,6 +104,8 @@ public:
   }
 
 private:
+  friend struct iokit_hid_manager_test_access;
+
   // This method is executed in the dispatcher thread.
   void start() {
     if (!service_monitors_.empty()) {
@@ -126,14 +128,7 @@ private:
               auto when = when_now() + device_matched_delay_;
               enqueue_to_dispatcher(
                   [this, registry_entry_id, device_ptr] {
-                    auto it = devices_.find(registry_entry_id);
-                    if (it == std::end(devices_)) {
-                      // device is already terminated.
-                      return;
-                    }
-
-                    device_matched(registry_entry_id, device_ptr);
-                    device_matched_called_ids_.insert(registry_entry_id);
+                    notify_device_matched(registry_entry_id, device_ptr);
                   },
                   when);
             }
@@ -141,20 +136,7 @@ private:
         });
 
         monitor->service_terminated.connect([this](auto&& registry_entry_id) {
-          auto it = devices_.find(registry_entry_id);
-          if (it != std::end(devices_)) {
-            devices_.erase(registry_entry_id);
-
-            auto it = device_matched_called_ids_.find(registry_entry_id);
-            if (it == std::end(device_matched_called_ids_)) {
-              // `device_matched` is not called yet.
-              // (The device is disconnected before `deviec_matched` is called.)
-              return;
-            }
-
-            device_terminated(registry_entry_id);
-            device_matched_called_ids_.erase(registry_entry_id);
-          }
+          notify_device_terminated(registry_entry_id);
         });
 
         monitor->error_occurred.connect([this](auto&& message, auto&& r) {
@@ -165,6 +147,29 @@ private:
 
         service_monitors_.push_back(monitor);
       }
+    }
+  }
+
+  void notify_device_matched(iokit_registry_entry_id::value_t registry_entry_id,
+                             const cf::cf_ptr<IOHIDDeviceRef>& device_ptr) {
+    if (!devices_.contains(registry_entry_id)) {
+      // The device disconnected during the match delay.
+      return;
+    }
+
+    // Finish updating state before calling slots that can release this manager.
+    device_matched_called_ids_.insert(registry_entry_id);
+    device_matched(registry_entry_id, device_ptr);
+  }
+
+  void notify_device_terminated(iokit_registry_entry_id::value_t registry_entry_id) {
+    if (devices_.erase(registry_entry_id) == 0) {
+      return;
+    }
+
+    // Skip the termination signal if the match notification was still pending.
+    if (device_matched_called_ids_.erase(registry_entry_id) != 0) {
+      device_terminated(registry_entry_id);
     }
   }
 
