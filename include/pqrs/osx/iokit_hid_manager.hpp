@@ -10,19 +10,24 @@
 
 #include <IOKit/hid/IOHIDDevice.h>
 #include <atomic>
+#include <deque>
+#include <dispatch/dispatch.h>
 #include <exception>
 #include <functional>
+#include <new>
 #include <pqrs/cf/number.hpp>
 #include <pqrs/gsl.hpp>
 #include <pqrs/hid.hpp>
 #include <pqrs/osx/iokit_service_monitor.hpp>
 #include <pqrs/signal_slot/signal.hpp>
+#include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
 namespace pqrs::osx {
-class iokit_hid_manager final : public dispatcher::extra::dispatcher_client {
+class iokit_hid_manager final : private dispatcher::extra::dispatcher_client {
 private:
   // Keep the guard first so member initialization failures also detach.
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
@@ -51,13 +56,15 @@ public:
 
   iokit_hid_manager(const iokit_hid_manager&) = delete;
 
+  // Snapshot matching dictionaries during construction. A non-null dictionary
+  // that is not a property list throws std::invalid_argument here.
   iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
                     pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
                     const std::vector<cf::cf_ptr<CFDictionaryRef>>& matching_dictionaries,
                     pqrs::dispatcher::duration device_matched_delay = pqrs::dispatcher::duration(0))
       : dispatcher_client(weak_dispatcher),
         run_loop_thread_(run_loop_thread),
-        matching_dictionaries_(matching_dictionaries),
+        matching_dictionaries_(snapshot_matching_dictionaries(matching_dictionaries)),
         device_matched_delay_(device_matched_delay) {
     dispatcher_client_constructor_exception_guard_.initialize();
   }
@@ -85,21 +92,29 @@ public:
 
   using stop_completion_handler = std::function<void()>;
 
-  // Completion runs on the dispatcher after the service monitors finish
-  // native cleanup. Keep the manager and both workers alive until it runs.
-  void async_stop(const stop_completion_handler& completion) {
-    async_stop(stop_completion_handler(completion));
+  // Completion runs on the dispatcher after native cleanup for this stop and
+  // any earlier pending stops. Keep the manager and both workers alive until it runs.
+  // Returns false if dispatch failed, in which case completion is not called.
+  [[nodiscard]] bool async_stop(const stop_completion_handler& completion) {
+    return async_stop(stop_completion_handler(completion));
   }
 
-  void async_stop(stop_completion_handler&& completion = {}) {
-    std::shared_ptr<stop_completion_handler> stored;
-    if (completion) {
-      stored = std::make_shared<stop_completion_handler>();
-      stored->swap(completion);
+  [[nodiscard]] bool async_stop(stop_completion_handler&& completion = {}) {
+    if (!completion) {
+      return enqueue_to_dispatcher([this] { stop(nullptr); });
     }
-    enqueue_to_dispatcher([this, stored = std::move(stored)] {
-      stop(stored);
+
+    auto request = std::make_shared<queued_stop_request>();
+    request->completion = std::make_unique<stop_completion_handler>();
+    request->completion->swap(completion);
+
+    const auto accepted = enqueue_to_dispatcher([this, request] {
+      stop(std::move(request->completion));
     });
+    if (!accepted) {
+      request->completion.reset();
+    }
+    return accepted;
   }
 
   void async_set_device_matched_delay(pqrs::dispatcher::duration value) {
@@ -144,6 +159,27 @@ public:
 
 private:
   friend struct iokit_hid_manager_test_access;
+
+  static std::vector<cf::cf_ptr<CFDictionaryRef>> snapshot_matching_dictionaries(
+      const std::vector<cf::cf_ptr<CFDictionaryRef>>& dictionaries) {
+    std::vector<cf::cf_ptr<CFDictionaryRef>> snapshots;
+    snapshots.reserve(dictionaries.size());
+    for (const auto& dictionary : dictionaries) {
+      if (!dictionary) {
+        continue;
+      }
+      if (!CFPropertyListIsValid(*dictionary, kCFPropertyListBinaryFormat_v1_0)) {
+        throw std::invalid_argument("The IOKit matching dictionary must be a property list.");
+      }
+      auto snapshot = cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(
+          CFPropertyListCreateDeepCopy(kCFAllocatorDefault, *dictionary, kCFPropertyListImmutable)));
+      if (!snapshot) {
+        throw std::bad_alloc();
+      }
+      snapshots.push_back(std::move(snapshot));
+    }
+    return snapshots;
+  }
 
   // Notifications are delivered synchronously, so payloads can borrow arguments.
   struct matched_event final {
@@ -224,6 +260,7 @@ private:
   struct device_state final {
     cf::cf_ptr<IOHIDDeviceRef> device;
     iokit_object_ptr service{};
+    std::unordered_set<size_t> matching_monitors{};
     bool matched{false};
   };
 
@@ -270,22 +307,42 @@ private:
     bool start_requested_{false};
   };
 
-  struct stop_state final {
-    std::unordered_map<const iokit_service_monitor*, pqrs::not_null_shared_ptr_t<iokit_service_monitor>> monitors;
-    std::vector<pqrs::not_null_shared_ptr_t<stop_completion_handler>> completions;
-
-    void complete_if_idle() {
-      if (!monitors.empty()) {
-        return;
+  struct queued_stop_request final {
+    ~queued_stop_request() {
+      if (completion) {
+        // Dispatcher detachment can erase this task while holding its queue
+        // locks. The user's captures may need to call the dispatcher again.
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), completion.release(), [](void* context) {
+          delete static_cast<stop_completion_handler*>(context);
+        });
       }
+    }
 
+    std::unique_ptr<stop_completion_handler> completion;
+  };
+
+  struct stop_batch final {
+    std::unordered_map<const iokit_service_monitor*, pqrs::not_null_shared_ptr_t<iokit_service_monitor>> monitors;
+    std::vector<std::unique_ptr<stop_completion_handler>> completions;
+  };
+
+  struct stop_state final {
+    // A later stop must wait for earlier cleanup, but cannot delay an
+    // earlier stop with monitors started in the meantime.
+    std::deque<pqrs::not_null_shared_ptr_t<stop_batch>> batches;
+
+    void complete_ready_batches() {
       std::exception_ptr first_error;
-      for (const auto& completion : std::exchange(completions, {})) {
-        try {
-          (*completion)();
-        } catch (...) {
-          if (!first_error) {
-            first_error = std::current_exception();
+      while (!batches.empty() && batches.front()->monitors.empty()) {
+        auto batch = batches.front();
+        batches.pop_front();
+        for (const auto& completion : batch->completions) {
+          try {
+            (*completion)();
+          } catch (...) {
+            if (!first_error) {
+              first_error = std::current_exception();
+            }
           }
         }
       }
@@ -298,18 +355,16 @@ private:
   // This method is executed in the dispatcher thread.
   void start() {
     if (service_monitors_.empty()) {
-      for (const auto& matching_dictionary : matching_dictionaries_) {
-        if (matching_dictionary) {
-          pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor = std::make_shared<iokit_service_monitor>(weak_dispatcher_,
-                                                                                                               run_loop_thread_,
-                                                                                                               *matching_dictionary);
-          auto subscription = monitor->connect({
-              .service_matched = [this](auto id, const auto& service) { service_matched(id, service); },
-              .service_terminated = [this](auto id) { notify_device_terminated(id); },
-              .error_occurred = [this](const auto& message, auto result) { notify_error(message, result); },
-          });
-          service_monitors_.emplace_back(std::make_shared<service_subscription>(weak_dispatcher_, std::move(monitor), std::move(subscription)));
-        }
+      for (size_t index = 0; index < matching_dictionaries_.size(); ++index) {
+        pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor = std::make_shared<iokit_service_monitor>(weak_dispatcher_,
+                                                                                                             run_loop_thread_,
+                                                                                                             *matching_dictionaries_[index]);
+        auto subscription = monitor->connect({
+            .service_matched = [this, index](auto id, const auto& service) { service_matched(index, id, service); },
+            .service_terminated = [this, index](auto id) { service_terminated(index, id); },
+            .error_occurred = [this](const auto& message, auto result) { notify_error(message, result); },
+        });
+        service_monitors_.emplace_back(std::make_shared<service_subscription>(weak_dispatcher_, std::move(monitor), std::move(subscription)));
       }
     }
 
@@ -318,16 +373,32 @@ private:
     }
   }
 
-  void service_matched(iokit_registry_entry_id::value_t id,
+  void service_matched(size_t monitor_index,
+                       iokit_registry_entry_id::value_t id,
                        const iokit_object_ptr& service) {
-    if (devices_.contains(id)) {
+    if (auto it = devices_.find(id); it != devices_.end()) {
+      it->second->matching_monitors.insert(monitor_index);
       return;
     }
 
     pqrs::not_null_shared_ptr_t<device_state> device = std::make_shared<device_state>();
     device->service = service;
+    device->matching_monitors.insert(monitor_index);
     devices_.emplace(id, device);
     create_device(id, device, true);
+  }
+
+  void service_terminated(size_t monitor_index, iokit_registry_entry_id::value_t id) {
+    if (auto it = devices_.find(id); it != devices_.end()) {
+      auto& matching_monitors = it->second->matching_monitors;
+      if (matching_monitors.erase(monitor_index) != 0 && matching_monitors.empty()) {
+        const auto matched = it->second->matched;
+        devices_.erase(it);
+        if (matched) {
+          deliver_notification(terminated_event{id});
+        }
+      }
+    }
   }
 
   void create_device(iokit_registry_entry_id::value_t id,
@@ -375,39 +446,38 @@ private:
     deliver_notification(matched_event{registry_entry_id, device.device});
   }
 
-  void notify_device_terminated(iokit_registry_entry_id::value_t registry_entry_id) {
-    if (auto it = devices_.find(registry_entry_id); it != devices_.end()) {
-      const auto matched = it->second->matched;
-      devices_.erase(it);
-      if (matched) {
-        deliver_notification(terminated_event{registry_entry_id});
-      }
-    }
-  }
-
   void notify_error(const std::string& message, kern_return result) {
     deliver_notification(error_event{message, result});
   }
 
   // This method is executed in the dispatcher thread.
-  void stop(const std::shared_ptr<stop_completion_handler>& completion) {
+  void stop(std::unique_ptr<stop_completion_handler> completion) {
     auto stopping = stop_state_;
-    if (completion) {
-      stopping->completions.emplace_back(completion);
-    }
-
-    for (const auto& service : std::exchange(service_monitors_, {})) {
-      auto id = &*service->monitor;
-      stopping->monitors.emplace(id, service->monitor);
-      service->monitor->async_shutdown([weak = pqrs::make_weak(stopping), id] {
-        if (auto state = weak.lock()) {
-          state->monitors.erase(id);
-          state->complete_if_idle();
-        }
-      });
+    if (auto services = std::exchange(service_monitors_, {}); !services.empty()) {
+      pqrs::not_null_shared_ptr_t<stop_batch> batch = std::make_shared<stop_batch>();
+      stopping->batches.push_back(batch);
+      for (const auto& service : services) {
+        auto id = &*service->monitor;
+        batch->monitors.emplace(id, service->monitor);
+        service->monitor->async_shutdown([weak_stopping = pqrs::make_weak(stopping), weak_batch = pqrs::make_weak(batch), id] {
+          if (auto state = weak_stopping.lock()) {
+            if (auto batch = weak_batch.lock()) {
+              batch->monitors.erase(id);
+              state->complete_ready_batches();
+            }
+          }
+        });
+      }
     }
     devices_.clear();
-    stopping->complete_if_idle();
+
+    if (completion) {
+      if (stopping->batches.empty()) {
+        (*completion)();
+      } else {
+        stopping->batches.back()->completions.push_back(std::move(completion));
+      }
+    }
   }
 
   pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread_;

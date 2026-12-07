@@ -1,14 +1,32 @@
 #include <boost/ut.hpp>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <future>
 #include <pqrs/osx/iokit_hid_manager.hpp>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 
 namespace {
 std::atomic<std::promise<void>*> port_retry_observed{nullptr};
 std::atomic<unsigned> port_attempts{0};
 unsigned device_attempts = 0;
+
+struct port_shutdown_gate final {
+  unsigned destroy_count{0};
+  std::shared_ptr<pqrs::thread_wait> entered = pqrs::make_thread_wait();
+  std::shared_ptr<pqrs::thread_wait> resume = pqrs::make_thread_wait();
+};
+
+std::atomic<port_shutdown_gate*> paused_port_shutdown{nullptr};
+
+void stop_and_wait(pqrs::osx::iokit_hid_manager& manager) {
+  auto stopped = pqrs::make_thread_wait();
+  if (!manager.async_stop([stopped] { stopped->notify(); })) {
+    std::abort();
+  }
+  stopped->wait_notice();
+}
 } // namespace
 
 // Override only the failure cases under test and forward other calls to IOKit.
@@ -27,6 +45,16 @@ extern "C" IONotificationPortRef IONotificationPortCreate(mach_port_t port) {
   return create(port);
 }
 
+extern "C" void IONotificationPortDestroy(IONotificationPortRef port) {
+  if (auto gate = paused_port_shutdown.load(); gate && ++gate->destroy_count == 2) {
+    gate->entered->notify();
+    gate->resume->wait_notice();
+  }
+
+  static const auto destroy = reinterpret_cast<decltype(&IONotificationPortDestroy)>(dlsym(RTLD_NEXT, "IONotificationPortDestroy"));
+  destroy(port);
+}
+
 extern "C" IOHIDDeviceRef IOHIDDeviceCreate(CFAllocatorRef allocator, io_service_t service) {
   if (service == IO_OBJECT_NULL) {
     if (++device_attempts == 1) {
@@ -43,7 +71,9 @@ extern "C" IOHIDDeviceRef IOHIDDeviceCreate(CFAllocatorRef allocator, io_service
 namespace pqrs::osx {
 struct iokit_hid_manager_test_access final {
   static void add_device(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
-    manager.devices_.emplace(id, std::make_shared<iokit_hid_manager::device_state>());
+    auto device = std::make_shared<iokit_hid_manager::device_state>();
+    device->matching_monitors.insert(0);
+    manager.devices_.emplace(id, std::move(device));
   }
 
   static void notify_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
@@ -57,12 +87,16 @@ struct iokit_hid_manager_test_access final {
     manager.schedule_device_matched(id, it->second);
   }
 
-  static void service_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
-    manager.service_matched(id, {});
+  static void service_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id, size_t monitor_index = 0) {
+    manager.service_matched(monitor_index, id, {});
   }
 
-  static void notify_terminated(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
-    manager.notify_device_terminated(id);
+  static void notify_terminated(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id, size_t monitor_index = 0) {
+    manager.service_terminated(monitor_index, id);
+  }
+
+  static CFDictionaryRef matching_dictionary(const iokit_hid_manager& manager) {
+    return *manager.matching_dictionaries_.front();
   }
 
   static void notify_error(iokit_hid_manager& manager, const std::string& message, kern_return result) {
@@ -79,6 +113,155 @@ struct iokit_hid_manager_test_access final {
 int main() {
   using namespace boost::ut;
   using namespace boost::ut::literals;
+
+  static_assert(!std::is_convertible_v<pqrs::osx::iokit_hid_manager*, pqrs::dispatcher::extra::dispatcher_client*>);
+
+  "matching dictionaries are validated and copied at construction"_test = [] {
+    using namespace pqrs::osx;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+
+    auto dictionary = pqrs::cf::adopt_cf_ptr(IOServiceMatching("pqrs_iokit_hid_manager_test"));
+    pqrs::cf::cf_ptr<CFDictionaryRef> matching(*dictionary);
+    {
+      iokit_hid_manager manager(dispatcher, run_loop_thread, {nullptr, matching});
+      auto invalid_value = pqrs::cf::adopt_cf_ptr(CFSetCreate(kCFAllocatorDefault, nullptr, 0, &kCFTypeSetCallBacks));
+      CFDictionarySetValue(*dictionary, CFSTR("invalid value"), *invalid_value);
+
+      const auto snapshot = iokit_hid_manager_test_access::matching_dictionary(manager);
+      expect(!CFDictionaryContainsKey(snapshot, CFSTR("invalid value")));
+      expect(throws<std::invalid_argument>([&] {
+        iokit_hid_manager invalid(dispatcher, run_loop_thread, {matching});
+      }));
+
+      manager.async_start();
+      stop_and_wait(manager);
+    }
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "discarding a queued stop lets its captures call the dispatcher"_test = [] {
+    using namespace std::chrono_literals;
+    struct enqueue_on_destruction final {
+      pqrs::dispatcher::dispatcher& dispatcher;
+      const pqrs::dispatcher::object_id& object_id;
+      std::promise<void>& work_ran;
+
+      ~enqueue_on_destruction() {
+        dispatcher.enqueue(object_id, [promise = &work_ran] { promise->set_value(); });
+      }
+    };
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    auto manager = std::make_unique<pqrs::osx::iokit_hid_manager>(
+        dispatcher, run_loop_thread, std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{});
+    auto object_id = pqrs::dispatcher::make_new_object_id();
+    dispatcher->attach(object_id);
+
+    std::promise<void> entered;
+    std::promise<void> proceed;
+    std::promise<void> destroyed;
+    auto may_proceed = proceed.get_future();
+    dispatcher->enqueue(object_id, [&] {
+      entered.set_value();
+      may_proceed.wait();
+      manager.reset();
+      destroyed.set_value();
+    });
+    entered.get_future().wait();
+
+    std::promise<void> work_ran;
+    bool completed = false;
+    auto capture = std::make_shared<enqueue_on_destruction>(*dispatcher, object_id, work_ran);
+    const auto accepted = manager->async_stop([capture = std::move(capture), &completed] { completed = true; });
+    proceed.set_value();
+
+    expect(accepted);
+    if (!expect(destroyed.get_future().wait_for(5s) == std::future_status::ready) ||
+        !expect(work_ran.get_future().wait_for(5s) == std::future_status::ready)) {
+      std::abort();
+    }
+    expect(!completed);
+
+    dispatcher->detach(object_id);
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "a rejected stop request reports that there will be no completion"_test = [] {
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    {
+      auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      pqrs::osx::iokit_hid_manager manager(dispatcher, run_loop_thread, {});
+      dispatcher->terminate();
+
+      bool completed = false;
+      const pqrs::osx::iokit_hid_manager::stop_completion_handler completion = [&] { completed = true; };
+      expect(!manager.async_stop(completion));
+      expect(!manager.async_stop([&] { completed = true; }));
+      expect(!completed);
+    }
+    run_loop_thread->terminate();
+  };
+
+  "a device stays matched until the last monitor reports termination"_test = [] {
+    using namespace pqrs::osx;
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+
+    {
+      iokit_hid_manager manager(dispatcher, run_loop_thread, {}, 1s);
+      using test_access = iokit_hid_manager_test_access;
+      const auto id = iokit_registry_entry_id::value_t(1);
+      size_t matches = 0;
+      size_t terminations = 0;
+      auto subscription = manager.connect({
+          .device_matched = [&](auto, const auto&) { ++matches; },
+          .device_terminated = [&](auto) { ++terminations; },
+      });
+
+      auto object_id = pqrs::dispatcher::make_new_object_id();
+      dispatcher->attach(object_id);
+      dispatcher->detach(object_id, [&] {
+        device_attempts = 1; // The IOKit test double succeeds immediately.
+        test_access::service_matched(manager, id, 0);
+        test_access::service_matched(manager, id, 1);
+        test_access::service_matched(manager, id, 1);
+      });
+
+      dispatcher->attach(object_id);
+      const auto match_time = pqrs::dispatcher::time_point(1s);
+      auto matched = pqrs::make_thread_wait();
+      dispatcher->enqueue(object_id, [matched] { matched->notify(); }, match_time);
+      time_source->set_now(match_time);
+      dispatcher->invoke();
+      matched->wait_notice();
+      expect(eq(matches, size_t{1}));
+
+      dispatcher->detach(object_id, [&] {
+        test_access::notify_terminated(manager, id, 0);
+        test_access::notify_terminated(manager, id, 0);
+      });
+      expect(eq(terminations, size_t{0}));
+
+      dispatcher->attach(object_id);
+      dispatcher->detach(object_id, [&] {
+        test_access::notify_terminated(manager, id, 1);
+      });
+      expect(eq(terminations, size_t{1}));
+      expect(eq(device_attempts, 2u));
+    }
+
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
 
   "iokit_hid_manager records device state before notifying callbacks"_test = [] {
     using namespace pqrs::osx;
@@ -255,9 +438,7 @@ int main() {
       run_at(pqrs::dispatcher::time_point(1s), [&] {
         iokit_hid_manager_test_access::schedule_matched(manager, id);
       });
-      auto stopped = pqrs::make_thread_wait();
-      manager.async_stop([stopped] { stopped->notify(); });
-      stopped->wait_notice();
+      stop_and_wait(manager);
       manager.async_start();
       run_at(pqrs::dispatcher::time_point(3s), [&] {
         iokit_hid_manager_test_access::schedule_matched(manager, id);
@@ -298,9 +479,7 @@ int main() {
       });
       manager.async_start();
       const auto retry_status = retry.wait_for(5s);
-      auto stopped = pqrs::make_thread_wait();
-      manager.async_stop([stopped] { stopped->notify(); });
-      stopped->wait_notice();
+      stop_and_wait(manager);
       port_retry_observed.store(nullptr);
 
       expect(retry_status == std::future_status::ready);
@@ -342,9 +521,7 @@ int main() {
       dispatcher->enqueue(object_id, [dispatcher_barrier] { dispatcher_barrier->notify(); });
       dispatcher_barrier->wait_notice();
 
-      auto stopped = pqrs::make_thread_wait();
-      manager.async_stop([stopped] { stopped->notify(); });
-      stopped->wait_notice();
+      stop_and_wait(manager);
 
       const auto after_retry = pqrs::dispatcher::time_point(2s);
       time_source->set_now(after_retry);
@@ -451,8 +628,10 @@ int main() {
       std::promise<bool> second;
       auto first_completion = first.get_future();
       auto second_completion = second.get_future();
-      manager.async_stop([&] { first.set_value(dispatcher->dispatcher_thread()); });
-      manager.async_stop([&] { second.set_value(dispatcher->dispatcher_thread()); });
+      if (!manager.async_stop([&] { first.set_value(dispatcher->dispatcher_thread()); }) ||
+          !manager.async_stop([&] { second.set_value(dispatcher->dispatcher_thread()); })) {
+        std::abort();
+      }
 
       auto object_id = pqrs::dispatcher::make_new_object_id();
       dispatcher->attach(object_id);
@@ -471,6 +650,73 @@ int main() {
       }
       expect(first_completion.get());
       expect(second_completion.get());
+      dispatcher->detach(object_id);
+    }
+
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "a stop completes before cleanup of monitors started afterward"_test = [] {
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    const auto matching = pqrs::cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(IOServiceMatching("pqrs_iokit_hid_manager_test")));
+
+    {
+      pqrs::osx::iokit_hid_manager manager(dispatcher, run_loop_thread, {matching});
+      port_shutdown_gate gate;
+      paused_port_shutdown.store(&gate);
+      auto object_id = pqrs::dispatcher::make_new_object_id();
+      dispatcher->attach(object_id);
+
+      auto loop_paused = pqrs::make_thread_wait();
+      auto release_loop = pqrs::make_thread_wait();
+      manager.async_start();
+      dispatcher->enqueue(object_id, [&] {
+        run_loop_thread->enqueue(^{
+          loop_paused->notify();
+          release_loop->wait_notice();
+        });
+      });
+      if (!loop_paused->wait_notice_for(5s)) {
+        std::abort();
+      }
+
+      auto first_stopped = pqrs::make_thread_wait();
+      auto second_stopped = pqrs::make_thread_wait();
+      if (!manager.async_stop([first_stopped] { first_stopped->notify(); })) {
+        std::abort();
+      }
+      manager.async_start();
+      dispatcher->enqueue(object_id, [&] {
+        // Queue the second stop before the first can finish, but hold its
+        // dispatcher task until the restarted monitor has registered.
+        if (!manager.async_stop([second_stopped] { second_stopped->notify(); })) {
+          std::abort();
+        }
+        auto restarted = pqrs::make_thread_wait();
+        run_loop_thread->enqueue(^{ restarted->notify(); });
+        release_loop->notify();
+        if (!restarted->wait_notice_for(5s)) {
+          std::abort();
+        }
+      });
+
+      if (!gate.entered->wait_notice_for(5s)) {
+        std::abort();
+      }
+      const auto first_completed_while_second_blocked = first_stopped->wait_notice_for(2s);
+      const auto second_completed_while_blocked = second_stopped->wait_notice_for(0s);
+      gate.resume->notify();
+
+      expect(first_completed_while_second_blocked);
+      expect(!second_completed_while_blocked);
+      if (!expect(first_stopped->wait_notice_for(5s)) || !expect(second_stopped->wait_notice_for(5s))) {
+        std::abort();
+      }
+      paused_port_shutdown.store(nullptr);
       dispatcher->detach(object_id);
     }
 
@@ -521,9 +767,7 @@ int main() {
         wait->wait_notice();
       }
 
-      auto stopped = pqrs::make_thread_wait();
-      hid_manager->async_stop([stopped] { stopped->notify(); });
-      stopped->wait_notice();
+      stop_and_wait(*hid_manager);
       hid_manager = nullptr;
     }
 

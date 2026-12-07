@@ -1,17 +1,22 @@
 #include <IOKit/hid/IOHIDUsageTables.h>
 #include <csignal>
+#include <cstdlib>
+#include <cstring>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <pqrs/osx/iokit_hid_device.hpp>
 #include <pqrs/osx/iokit_hid_manager.hpp>
-
-namespace {
-auto global_wait = pqrs::make_thread_wait();
-}
+#include <pthread.h>
 
 int main() {
-  std::signal(SIGINT, [](int) {
-    global_wait->notify();
-  });
+  // The worker threads inherit this mask. The main thread handles SIGINT
+  // synchronously so shutdown can use locks and condition variables.
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
+    std::cerr << "pthread_sigmask failed: " << std::strerror(error) << std::endl;
+    return EXIT_FAILURE;
+  }
 
   auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source,
@@ -66,13 +71,21 @@ int main() {
 
   // ============================================================
 
-  global_wait->wait_notice();
+  int received_signal = 0;
+  const auto wait_error = sigwait(&signals, &received_signal);
+  if (wait_error != 0) {
+    std::cerr << "sigwait failed: " << std::strerror(wait_error) << std::endl;
+  }
 
   // ============================================================
 
   auto stopped = pqrs::make_thread_wait();
-  hid_manager->async_stop([stopped] { stopped->notify(); });
-  stopped->wait_notice();
+  const auto stop_requested = hid_manager->async_stop([stopped] { stopped->notify(); });
+  if (stop_requested) {
+    stopped->wait_notice();
+  } else {
+    std::cerr << "Failed to submit the HID manager stop request." << std::endl;
+  }
   subscription.reset();
   hid_manager = nullptr;
 
@@ -84,5 +97,5 @@ int main() {
 
   std::cout << "finished" << std::endl;
 
-  return 0;
+  return wait_error == 0 && stop_requested ? EXIT_SUCCESS : EXIT_FAILURE;
 }
