@@ -1,8 +1,44 @@
 #include <boost/ut.hpp>
+#include <dlfcn.h>
 #include <future>
 #include <pqrs/osx/iokit_hid_manager.hpp>
 #include <stdexcept>
 #include <string_view>
+
+namespace {
+std::atomic<std::promise<void>*> port_retry_observed{nullptr};
+std::atomic<unsigned> port_attempts{0};
+unsigned device_attempts = 0;
+} // namespace
+
+// Override only the failure cases under test and forward other calls to IOKit.
+extern "C" IONotificationPortRef IONotificationPortCreate(mach_port_t port) {
+  if (auto observed = port_retry_observed.load()) {
+    switch (++port_attempts) {
+      case 1:
+        return nullptr;
+      case 3:
+        observed->set_value();
+        break;
+    }
+  }
+
+  static const auto create = reinterpret_cast<decltype(&IONotificationPortCreate)>(dlsym(RTLD_NEXT, "IONotificationPortCreate"));
+  return create(port);
+}
+
+extern "C" IOHIDDeviceRef IOHIDDeviceCreate(CFAllocatorRef allocator, io_service_t service) {
+  if (service == IO_OBJECT_NULL) {
+    if (++device_attempts == 1) {
+      return nullptr;
+    }
+    // Consumers in this test only retain and release the opaque CF object.
+    return reinterpret_cast<IOHIDDeviceRef>(const_cast<void*>(CFRetain(kCFBooleanTrue)));
+  }
+
+  static const auto create = reinterpret_cast<decltype(&IOHIDDeviceCreate)>(dlsym(RTLD_NEXT, "IOHIDDeviceCreate"));
+  return create(allocator, service);
+}
 
 namespace pqrs::osx {
 struct iokit_hid_manager_test_access final {
@@ -17,7 +53,12 @@ struct iokit_hid_manager_test_access final {
   }
 
   static void schedule_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
-    manager.schedule_device_matched(id, nullptr);
+    auto [it, inserted] = manager.devices_.emplace(id, std::make_shared<iokit_hid_manager::device_state>());
+    manager.schedule_device_matched(id, it->second);
+  }
+
+  static void service_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
+    manager.service_matched(id, {});
   }
 
   static void notify_terminated(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
@@ -230,6 +271,159 @@ int main() {
 
       dispatcher->detach(object_id);
     }
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "a monitor that failed during initial setup retries automatically"_test = [] {
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    const auto matching = pqrs::cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(IOServiceMatching("pqrs_iokit_hid_manager_test")));
+
+    {
+      pqrs::osx::iokit_hid_manager manager(dispatcher, run_loop_thread, {matching, matching});
+      std::promise<void> retry_observed;
+      auto retry = retry_observed.get_future();
+      port_attempts = 0;
+      port_retry_observed.store(&retry_observed);
+      size_t error_count = 0;
+      auto subscription = manager.connect({
+          .error_occurred = [&](const auto& message, auto) {
+            if (message.find("IONotificationPortCreate") != std::string::npos) {
+              ++error_count;
+            }
+          },
+      });
+      manager.async_start();
+      const auto retry_status = retry.wait_for(5s);
+      auto stopped = pqrs::make_thread_wait();
+      manager.async_stop([stopped] { stopped->notify(); });
+      stopped->wait_notice();
+      port_retry_observed.store(nullptr);
+
+      expect(retry_status == std::future_status::ready);
+      expect(eq(port_attempts.load(), 3u));
+      expect(eq(error_count, size_t{1}));
+    }
+
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "stopping cancels a pending monitor start retry"_test = [] {
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    const auto matching = pqrs::cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(IOServiceMatching("pqrs_iokit_hid_manager_test")));
+
+    {
+      pqrs::osx::iokit_hid_manager manager(dispatcher, run_loop_thread, {matching});
+      std::promise<void> unexpected_retry;
+      port_attempts = 0;
+      port_retry_observed.store(&unexpected_retry);
+      auto failed = pqrs::make_thread_wait();
+      auto subscription = manager.connect({
+          .error_occurred = [failed](const auto&, auto) { failed->notify(); },
+      });
+      manager.async_start();
+      failed->wait_notice();
+
+      // Wait until the run loop posted the failed start result and the
+      // dispatcher had a chance to schedule its retry.
+      auto loop_barrier = pqrs::make_thread_wait();
+      run_loop_thread->enqueue(^{ loop_barrier->notify(); });
+      loop_barrier->wait_notice();
+      auto object_id = pqrs::dispatcher::make_new_object_id();
+      dispatcher->attach(object_id);
+      auto dispatcher_barrier = pqrs::make_thread_wait();
+      dispatcher->enqueue(object_id, [dispatcher_barrier] { dispatcher_barrier->notify(); });
+      dispatcher_barrier->wait_notice();
+
+      auto stopped = pqrs::make_thread_wait();
+      manager.async_stop([stopped] { stopped->notify(); });
+      stopped->wait_notice();
+
+      const auto after_retry = pqrs::dispatcher::time_point(2s);
+      time_source->set_now(after_retry);
+      auto checked = pqrs::make_thread_wait();
+      dispatcher->enqueue(object_id, [checked] { checked->notify(); }, after_retry);
+      checked->wait_notice();
+      auto loop_checked = pqrs::make_thread_wait();
+      run_loop_thread->enqueue(^{ loop_checked->notify(); });
+      loop_checked->wait_notice();
+      port_retry_observed.store(nullptr);
+
+      expect(eq(port_attempts.load(), 1u));
+      dispatcher->detach(object_id);
+    }
+
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "HID device creation is retried without another service notification"_test = [] {
+    using namespace pqrs::osx;
+    using namespace std::chrono_literals;
+    using pqrs::dispatcher::time_point;
+    auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+
+    {
+      iokit_hid_manager manager(dispatcher, run_loop_thread, {}, 100ms);
+      const auto id = iokit_registry_entry_id::value_t(1);
+      size_t matches = 0;
+      size_t errors = 0;
+      auto subscription = manager.connect({
+          .device_matched = [&](auto matched_id, const auto& device) {
+            if (matched_id == id && device) {
+              ++matches;
+            } },
+          .error_occurred = [&](const auto& message, auto result) {
+            if (message.find("IOHIDDeviceCreate") != std::string::npos && result.get() == kIOReturnError) {
+              ++errors;
+            } },
+      });
+      auto object_id = pqrs::dispatcher::make_new_object_id();
+      dispatcher->attach(object_id);
+      auto run_at = [&](auto when, auto function) {
+        auto done = pqrs::make_thread_wait();
+        dispatcher->enqueue(object_id, [&, done] {
+          function();
+          done->notify(); }, when);
+        time_source->set_now(when);
+        dispatcher->invoke();
+        done->wait_notice();
+      };
+
+      run_at(time_point(1s), [&] {
+        device_attempts = 0;
+        iokit_hid_manager_test_access::service_matched(manager, id);
+      });
+      expect(eq(errors, size_t{1}));
+      expect(eq(matches, size_t{0}));
+
+      run_at(time_point(2s), [] {});
+      expect(eq(device_attempts, 2u));
+      expect(eq(matches, size_t{0}));
+      run_at(time_point(2100ms), [] {});
+      expect(eq(matches, size_t{1}));
+      expect(eq(errors, size_t{1}));
+
+      run_at(time_point(3s), [&] {
+        device_attempts = 0;
+        const auto disconnected_id = iokit_registry_entry_id::value_t(2);
+        iokit_hid_manager_test_access::service_matched(manager, disconnected_id);
+        iokit_hid_manager_test_access::notify_terminated(manager, disconnected_id);
+      });
+      run_at(time_point(4s), [] {});
+      expect(eq(device_attempts, 1u));
+      dispatcher->detach(object_id);
+    }
+
     run_loop_thread->terminate();
     dispatcher->terminate();
   };

@@ -70,12 +70,13 @@ public:
       for (auto& service : service_monitors_) {
         // Destruction can happen in a forwarded service notification. The
         // monitor disconnects the slot without waiting for its own callback.
-        static_cast<void>(service.subscription.release());
+        static_cast<void>(service->subscription.release());
       }
       service_monitors_.clear();
     });
   }
 
+  // A monitor that fails to start retries automatically until it starts or is stopped.
   void async_start() {
     enqueue_to_dispatcher([this] {
       start();
@@ -222,12 +223,51 @@ private:
 
   struct device_state final {
     cf::cf_ptr<IOHIDDeviceRef> device;
+    iokit_object_ptr service{};
     bool matched{false};
   };
 
-  struct service_subscription final {
+  struct service_subscription final : private dispatcher::extra::dispatcher_client,
+                                      std::enable_shared_from_this<service_subscription> {
+    service_subscription(const std::weak_ptr<dispatcher::dispatcher>& weak_dispatcher,
+                         pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor,
+                         signal_slot::scoped_connection&& subscription)
+        : dispatcher_client(weak_dispatcher),
+          monitor(std::move(monitor)),
+          subscription(std::move(subscription)) {
+    }
+
+    ~service_subscription() override {
+      detach_from_dispatcher();
+    }
+
+    void start() {
+      if (!std::exchange(start_requested_, true)) {
+        start_monitor();
+      }
+    }
+
     pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor;
     signal_slot::scoped_connection subscription;
+
+  private:
+    void start_monitor() {
+      monitor->async_start([weak = weak_from_this()](auto result) {
+        if (result.status == iokit_service_monitor::start_status::failed) {
+          if (auto self = weak.lock()) {
+            self->enqueue_to_dispatcher(
+                [weak] {
+                  if (auto self = weak.lock()) {
+                    self->start_monitor();
+                  }
+                },
+                self->when_now() + std::chrono::seconds(1));
+          }
+        }
+      });
+    }
+
+    bool start_requested_{false};
   };
 
   struct stop_state final {
@@ -257,45 +297,72 @@ private:
 
   // This method is executed in the dispatcher thread.
   void start() {
-    if (!service_monitors_.empty()) {
-      // already started
-      return;
+    if (service_monitors_.empty()) {
+      for (const auto& matching_dictionary : matching_dictionaries_) {
+        if (matching_dictionary) {
+          pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor = std::make_shared<iokit_service_monitor>(weak_dispatcher_,
+                                                                                                               run_loop_thread_,
+                                                                                                               *matching_dictionary);
+          auto subscription = monitor->connect({
+              .service_matched = [this](auto id, const auto& service) { service_matched(id, service); },
+              .service_terminated = [this](auto id) { notify_device_terminated(id); },
+              .error_occurred = [this](const auto& message, auto result) { notify_error(message, result); },
+          });
+          service_monitors_.emplace_back(std::make_shared<service_subscription>(weak_dispatcher_, std::move(monitor), std::move(subscription)));
+        }
+      }
     }
 
-    for (const auto& matching_dictionary : matching_dictionaries_) {
-      if (matching_dictionary) {
-        pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor = std::make_shared<iokit_service_monitor>(weak_dispatcher_,
-                                                                                                             run_loop_thread_,
-                                                                                                             *matching_dictionary);
-
-        const auto on_match = [this](auto registry_entry_id, const iokit_object_ptr& service_ptr) {
-          if (!devices_.contains(registry_entry_id)) {
-            if (auto device = IOHIDDeviceCreate(kCFAllocatorDefault, *service_ptr)) {
-              schedule_device_matched(registry_entry_id, cf::adopt_cf_ptr(device));
-            }
-          }
-        };
-
-        auto subscription = monitor->connect({
-            .service_matched = on_match,
-            .service_terminated = [this](auto id) { notify_device_terminated(id); },
-            .error_occurred = [this](const auto& message, auto result) { notify_error(message, result); },
-        });
-        service_monitors_.emplace_back(monitor, std::move(subscription));
-        monitor->async_start();
-      }
+    for (const auto& service : service_monitors_) {
+      service->start();
     }
   }
 
-  void schedule_device_matched(iokit_registry_entry_id::value_t registry_entry_id,
-                               cf::cf_ptr<IOHIDDeviceRef> device_ptr) {
-    pqrs::not_null_shared_ptr_t<device_state> device = std::make_shared<device_state>(std::move(device_ptr));
-    devices_.emplace(registry_entry_id, device);
+  void service_matched(iokit_registry_entry_id::value_t id,
+                       const iokit_object_ptr& service) {
+    if (devices_.contains(id)) {
+      return;
+    }
+
+    pqrs::not_null_shared_ptr_t<device_state> device = std::make_shared<device_state>();
+    device->service = service;
+    devices_.emplace(id, device);
+    create_device(id, device, true);
+  }
+
+  void create_device(iokit_registry_entry_id::value_t id,
+                     const pqrs::not_null_shared_ptr_t<device_state>& device,
+                     bool report_failure) {
+    if (auto created = IOHIDDeviceCreate(kCFAllocatorDefault, *device->service)) {
+      device->device = cf::adopt_cf_ptr(created);
+      device->service.reset();
+      schedule_device_matched(id, device);
+      return;
+    }
+
+    // A missed creation must be retried here. The service monitor already
+    // recorded this ID and will not report it again while it stays connected.
     enqueue_to_dispatcher(
-        [this, registry_entry_id, weak = pqrs::make_weak(device)] {
+        [this, id, weak = pqrs::make_weak(device)] {
+          if (auto device = weak.lock()) {
+            create_device(id, pqrs::not_null_shared_ptr_t<device_state>(std::move(device)), false);
+          }
+        },
+        when_now() + std::chrono::seconds(1));
+
+    if (report_failure) {
+      notify_error("IOHIDDeviceCreate failed for registry entry " + std::to_string(type_safe::get(id)),
+                   kIOReturnError);
+    }
+  }
+
+  void schedule_device_matched(iokit_registry_entry_id::value_t id,
+                               const pqrs::not_null_shared_ptr_t<device_state>& device) {
+    enqueue_to_dispatcher(
+        [this, id, weak = pqrs::make_weak(device)] {
           // Termination or stop removes this device even if the ID is reused.
           if (auto device = weak.lock()) {
-            notify_device_matched(registry_entry_id, *device);
+            notify_device_matched(id, *device);
           }
         },
         when_now() + device_matched_delay_);
@@ -330,9 +397,9 @@ private:
     }
 
     for (const auto& service : std::exchange(service_monitors_, {})) {
-      auto id = &*service.monitor;
-      stopping->monitors.emplace(id, service.monitor);
-      service.monitor->async_shutdown([weak = pqrs::make_weak(stopping), id] {
+      auto id = &*service->monitor;
+      stopping->monitors.emplace(id, service->monitor);
+      service->monitor->async_shutdown([weak = pqrs::make_weak(stopping), id] {
         if (auto state = weak.lock()) {
           state->monitors.erase(id);
           state->complete_if_idle();
@@ -348,7 +415,7 @@ private:
   pqrs::dispatcher::duration device_matched_delay_;
   std::unordered_map<iokit_registry_entry_id::value_t, pqrs::not_null_shared_ptr_t<device_state>> devices_;
   const pqrs::not_null_shared_ptr_t<stop_state> stop_state_ = std::make_shared<stop_state>();
-  std::vector<service_subscription> service_monitors_;
+  std::vector<pqrs::not_null_shared_ptr_t<service_subscription>> service_monitors_;
   const pqrs::not_null_shared_ptr_t<notification_state> notifications_ = std::make_shared<notification_state>();
 };
 } // namespace pqrs::osx
