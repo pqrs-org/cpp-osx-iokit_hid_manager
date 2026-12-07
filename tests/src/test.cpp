@@ -1,15 +1,23 @@
 #include <boost/ut.hpp>
 #include <future>
 #include <pqrs/osx/iokit_hid_manager.hpp>
+#include <stdexcept>
+#include <string_view>
 
 namespace pqrs::osx {
 struct iokit_hid_manager_test_access final {
   static void add_device(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
-    manager.devices_.emplace(id, nullptr);
+    manager.devices_.emplace(id, std::make_shared<iokit_hid_manager::device_state>());
   }
 
   static void notify_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
-    manager.notify_device_matched(id, nullptr);
+    if (auto it = manager.devices_.find(id); it != manager.devices_.end()) {
+      manager.notify_device_matched(id, *it->second);
+    }
+  }
+
+  static void schedule_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
+    manager.schedule_device_matched(id, nullptr);
   }
 
   static void notify_terminated(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
@@ -21,7 +29,8 @@ struct iokit_hid_manager_test_access final {
   }
 
   static bool match_recorded(const iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
-    return manager.device_matched_called_ids_.contains(id);
+    auto it = manager.devices_.find(id);
+    return it != manager.devices_.end() && it->second->matched;
   }
 };
 } // namespace pqrs::osx
@@ -130,6 +139,97 @@ int main() {
     expect(!destroy_manager.connected());
     expect(!later_subscription.connected());
 
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "notifications reach later subscriptions before rethrowing the first exception"_test = [] {
+    using namespace pqrs::osx;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    {
+      iokit_hid_manager manager(dispatcher, run_loop_thread, {});
+      auto first = manager.connect({
+          .error_occurred = [](const auto&, auto) { throw std::runtime_error("first"); },
+      });
+      size_t later_calls = 0;
+      auto second = manager.connect({
+          .error_occurred = [&](const auto&, auto) {
+            ++later_calls;
+            throw std::logic_error("second");
+          },
+      });
+      auto last = manager.connect({
+          .error_occurred = [&](const auto&, auto) { ++later_calls; },
+      });
+
+      bool caught_first = false;
+      auto object_id = pqrs::dispatcher::make_new_object_id();
+      dispatcher->attach(object_id);
+      dispatcher->detach(object_id, [&] {
+        try {
+          iokit_hid_manager_test_access::notify_error(manager, "test error", kIOReturnError);
+        } catch (const std::runtime_error& e) {
+          caught_first = std::string_view(e.what()) == "first";
+        } catch (...) {
+        }
+      });
+
+      expect(caught_first);
+      expect(eq(later_calls, size_t{2}));
+    }
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "a delayed match from before stop is discarded when the same device is found after restart"_test = [] {
+    using namespace pqrs::osx;
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    {
+      iokit_hid_manager manager(dispatcher, run_loop_thread, {}, 10s);
+      std::vector<pqrs::dispatcher::time_point> match_times;
+      auto subscription = manager.connect({
+          .device_matched = [&](auto, const auto&) { match_times.push_back(time_source->now()); },
+      });
+      const auto id = iokit_registry_entry_id::value_t(1);
+      auto object_id = pqrs::dispatcher::make_new_object_id();
+      dispatcher->attach(object_id);
+
+      // The barrier runs after all tasks already queued for this time.
+      auto run_at = [&](pqrs::dispatcher::time_point when, auto function) {
+        auto done = pqrs::make_thread_wait();
+        dispatcher->enqueue(object_id, [&, done] {
+          function();
+          done->notify(); }, when);
+        time_source->set_now(when);
+        dispatcher->invoke();
+        done->wait_notice();
+      };
+
+      manager.async_start();
+      run_at(pqrs::dispatcher::time_point(1s), [&] {
+        iokit_hid_manager_test_access::schedule_matched(manager, id);
+      });
+      auto stopped = pqrs::make_thread_wait();
+      manager.async_stop([stopped] { stopped->notify(); });
+      stopped->wait_notice();
+      manager.async_start();
+      run_at(pqrs::dispatcher::time_point(3s), [&] {
+        iokit_hid_manager_test_access::schedule_matched(manager, id);
+      });
+
+      run_at(pqrs::dispatcher::time_point(11s), [] {});
+      expect(match_times.empty());
+      const auto new_match_time = pqrs::dispatcher::time_point(13s);
+      run_at(new_match_time, [] {});
+      expect(match_times == std::vector{new_match_time});
+
+      dispatcher->detach(object_id);
+    }
     run_loop_thread->terminate();
     dispatcher->terminate();
   };
