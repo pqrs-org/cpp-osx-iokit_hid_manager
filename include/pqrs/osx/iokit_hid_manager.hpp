@@ -9,12 +9,17 @@
 // `pqrs::osx::iokit_hid_manager` can be used safely in a multi-threaded environment.
 
 #include <IOKit/hid/IOHIDDevice.h>
+#include <atomic>
+#include <exception>
+#include <functional>
 #include <pqrs/cf/number.hpp>
 #include <pqrs/gsl.hpp>
 #include <pqrs/hid.hpp>
 #include <pqrs/osx/iokit_service_monitor.hpp>
+#include <pqrs/signal_slot/signal.hpp>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 namespace pqrs::osx {
@@ -24,11 +29,23 @@ private:
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
-  // Signals (invoked from the dispatcher thread)
+  struct handlers final {
+    std::function<void(iokit_registry_entry_id::value_t, cf::cf_ptr<IOHIDDeviceRef>)> device_matched{};
+    std::function<void(iokit_registry_entry_id::value_t)> device_terminated{};
+    std::function<void(const std::string&, kern_return)> error_occurred{};
+  };
 
-  nod::signal<void(iokit_registry_entry_id::value_t, cf::cf_ptr<IOHIDDeviceRef>)> device_matched;
-  nod::signal<void(iokit_registry_entry_id::value_t)> device_terminated;
-  nod::signal<void(const std::string&, kern_return)> error_occurred;
+  // Omitted handlers are ignored. Keep the returned handle for the whole
+  // subscription, and reset or destroy it outside its callbacks.
+  // Handlers run on the dispatcher. Lvalues are copied and rvalues are transferred.
+  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
+    auto weak = pqrs::make_weak(notifications_);
+    return connect(weak, handlers(callbacks));
+  }
+
+  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) {
+    return connect(pqrs::make_weak(notifications_), std::move(callbacks));
+  }
 
   // Methods
 
@@ -45,9 +62,17 @@ public:
     dispatcher_client_constructor_exception_guard_.initialize();
   }
 
+  // Complete async_stop before terminating either worker. Destruction stops
+  // delivery and lets the service monitors schedule their native cleanup.
   ~iokit_hid_manager() override {
+    notifications_->active.store(false);
     detach_from_dispatcher([this] {
-      stop();
+      for (auto& service : service_monitors_) {
+        // Destruction can happen in a forwarded service notification. The
+        // monitor disconnects the slot without waiting for its own callback.
+        static_cast<void>(service.subscription.release());
+      }
+      service_monitors_.clear();
     });
   }
 
@@ -57,9 +82,22 @@ public:
     });
   }
 
-  void async_stop() {
-    enqueue_to_dispatcher([this] {
-      stop();
+  using stop_completion_handler = std::function<void()>;
+
+  // Completion runs on the dispatcher after the service monitors finish
+  // native cleanup. Keep the manager and both workers alive until it runs.
+  void async_stop(const stop_completion_handler& completion) {
+    async_stop(stop_completion_handler(completion));
+  }
+
+  void async_stop(stop_completion_handler&& completion = {}) {
+    std::shared_ptr<stop_completion_handler> stored;
+    if (completion) {
+      stored = std::make_shared<stop_completion_handler>();
+      stored->swap(completion);
+    }
+    enqueue_to_dispatcher([this, stored = std::move(stored)] {
+      stop(stored);
     });
   }
 
@@ -106,6 +144,98 @@ public:
 private:
   friend struct iokit_hid_manager_test_access;
 
+  // Notifications are delivered synchronously, so payloads can borrow arguments.
+  struct matched_event final {
+    iokit_registry_entry_id::value_t id;
+    const cf::cf_ptr<IOHIDDeviceRef>& device;
+
+    void deliver(const handlers& callbacks) const {
+      if (callbacks.device_matched) {
+        callbacks.device_matched(id, device);
+      }
+    }
+  };
+
+  struct terminated_event final {
+    iokit_registry_entry_id::value_t id;
+
+    void deliver(const handlers& callbacks) const {
+      if (callbacks.device_terminated) {
+        callbacks.device_terminated(id);
+      }
+    }
+  };
+
+  struct error_event final {
+    const std::string& message;
+    kern_return result;
+
+    void deliver(const handlers& callbacks) const {
+      if (callbacks.error_occurred) {
+        callbacks.error_occurred(message, result);
+      }
+    }
+  };
+
+  using notification = std::variant<matched_event, terminated_event, error_event>;
+
+  struct notification_state final {
+    signal_slot::signal<void(const notification&)> signal;
+    std::atomic<bool> active{true};
+  };
+
+  static signal_slot::scoped_connection connect(const std::weak_ptr<notification_state>& weak,
+                                                handlers&& callbacks) {
+    if (!callbacks.device_matched && !callbacks.device_terminated && !callbacks.error_occurred) {
+      return {};
+    }
+
+    auto stored = std::make_shared<handlers>();
+    stored->device_matched.swap(callbacks.device_matched);
+    stored->device_terminated.swap(callbacks.device_terminated);
+    stored->error_occurred.swap(callbacks.error_occurred);
+
+    if (auto state = weak.lock(); state && state->active.load()) {
+      return state->signal.connect([weak, stored = std::move(stored)](const notification& event) {
+        if (auto state = weak.lock(); state && state->active.load()) {
+          std::visit([&](const auto& payload) { payload.deliver(*stored); }, event);
+        }
+      });
+    }
+
+    return {};
+  }
+
+  struct service_subscription final {
+    pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor;
+    signal_slot::scoped_connection subscription;
+  };
+
+  struct stop_state final {
+    std::unordered_map<const iokit_service_monitor*, pqrs::not_null_shared_ptr_t<iokit_service_monitor>> monitors;
+    std::vector<pqrs::not_null_shared_ptr_t<stop_completion_handler>> completions;
+
+    void complete_if_idle() {
+      if (!monitors.empty()) {
+        return;
+      }
+
+      std::exception_ptr first_error;
+      for (const auto& completion : std::exchange(completions, {})) {
+        try {
+          (*completion)();
+        } catch (...) {
+          if (!first_error) {
+            first_error = std::current_exception();
+          }
+        }
+      }
+      if (first_error) {
+        std::rethrow_exception(first_error);
+      }
+    }
+  };
+
   // This method is executed in the dispatcher thread.
   void start() {
     if (!service_monitors_.empty()) {
@@ -119,7 +249,7 @@ private:
                                                                                                              run_loop_thread_,
                                                                                                              *matching_dictionary);
 
-        monitor->service_matched.connect([this](auto&& registry_entry_id, auto&& service_ptr) {
+        const auto on_match = [this](auto registry_entry_id, const iokit_object_ptr& service_ptr) {
           if (devices_.find(registry_entry_id) == std::end(devices_)) {
             if (auto device = IOHIDDeviceCreate(kCFAllocatorDefault, *service_ptr)) {
               auto device_ptr = cf::adopt_cf_ptr(device);
@@ -133,19 +263,15 @@ private:
                   when);
             }
           }
-        });
+        };
 
-        monitor->service_terminated.connect([this](auto&& registry_entry_id) {
-          notify_device_terminated(registry_entry_id);
+        auto subscription = monitor->connect({
+            .service_matched = on_match,
+            .service_terminated = [this](auto id) { notify_device_terminated(id); },
+            .error_occurred = [this](const auto& message, auto result) { notify_error(message, result); },
         });
-
-        monitor->error_occurred.connect([this](auto&& message, auto&& r) {
-          error_occurred(message, r);
-        });
-
+        service_monitors_.emplace_back(monitor, std::move(subscription));
         monitor->async_start();
-
-        service_monitors_.push_back(monitor);
       }
     }
   }
@@ -159,7 +285,7 @@ private:
 
     // Finish updating state before calling slots that can release this manager.
     device_matched_called_ids_.insert(registry_entry_id);
-    device_matched(registry_entry_id, device_ptr);
+    notifications_->signal(matched_event{registry_entry_id, device_ptr});
   }
 
   void notify_device_terminated(iokit_registry_entry_id::value_t registry_entry_id) {
@@ -169,22 +295,43 @@ private:
 
     // Skip the termination signal if the match notification was still pending.
     if (device_matched_called_ids_.erase(registry_entry_id) != 0) {
-      device_terminated(registry_entry_id);
+      notifications_->signal(terminated_event{registry_entry_id});
     }
   }
 
+  void notify_error(const std::string& message, kern_return result) {
+    notifications_->signal(error_event{message, result});
+  }
+
   // This method is executed in the dispatcher thread.
-  void stop() {
-    service_monitors_.clear();
+  void stop(const std::shared_ptr<stop_completion_handler>& completion) {
+    auto stopping = stop_state_;
+    if (completion) {
+      stopping->completions.emplace_back(completion);
+    }
+
+    for (const auto& service : std::exchange(service_monitors_, {})) {
+      auto id = &*service.monitor;
+      stopping->monitors.emplace(id, service.monitor);
+      service.monitor->async_shutdown([weak = pqrs::make_weak(stopping), id] {
+        if (auto state = weak.lock()) {
+          state->monitors.erase(id);
+          state->complete_if_idle();
+        }
+      });
+    }
     devices_.clear();
     device_matched_called_ids_.clear();
+    stopping->complete_if_idle();
   }
 
   pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread_;
   std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries_;
   pqrs::dispatcher::duration device_matched_delay_;
-  std::vector<pqrs::not_null_shared_ptr_t<iokit_service_monitor>> service_monitors_;
   std::unordered_map<iokit_registry_entry_id::value_t, cf::cf_ptr<IOHIDDeviceRef>> devices_;
   std::unordered_set<iokit_registry_entry_id::value_t> device_matched_called_ids_;
+  const pqrs::not_null_shared_ptr_t<stop_state> stop_state_ = std::make_shared<stop_state>();
+  std::vector<service_subscription> service_monitors_;
+  const pqrs::not_null_shared_ptr_t<notification_state> notifications_ = std::make_shared<notification_state>();
 };
 } // namespace pqrs::osx

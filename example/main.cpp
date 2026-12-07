@@ -41,28 +41,23 @@ int main() {
                                                                     matching_dictionaries,
                                                                     std::chrono::milliseconds(1000));
 
-  hid_manager->device_matched.connect([](auto&& registry_entry_id, auto&& device_ptr) {
-    std::cout << "device_matched registry_entry_id:" << registry_entry_id << std::endl;
+  auto subscription = hid_manager->connect({
+      .device_matched = [](auto registry_entry_id, const auto& device_ptr) {
+        std::cout << "device_matched registry_entry_id:" << registry_entry_id << std::endl;
 
-    if (device_ptr) {
-      pqrs::osx::iokit_hid_device d(*device_ptr);
+        if (device_ptr) {
+          pqrs::osx::iokit_hid_device d(*device_ptr);
 
-      if (auto manufacturer = d.find_manufacturer()) {
-        std::cout << "  manufacturer: " << *manufacturer << std::endl;
-      }
+          if (auto manufacturer = d.find_manufacturer()) {
+            std::cout << "  manufacturer: " << *manufacturer << std::endl;
+          }
 
-      if (auto product = d.find_product()) {
-        std::cout << "  product: " << *product << std::endl;
-      }
-    }
-  });
-
-  hid_manager->device_terminated.connect([](auto&& registry_entry_id) {
-    std::cout << "device_terminated registry_entry_id:" << registry_entry_id << std::endl;
-  });
-
-  hid_manager->error_occurred.connect([](auto&& message, auto&& kern_return) {
-    std::cerr << "error_occurred " << message << " " << kern_return << std::endl;
+          if (auto product = d.find_product()) {
+            std::cout << "  product: " << *product << std::endl;
+          }
+        } },
+      .device_terminated = [](auto registry_entry_id) { std::cout << "device_terminated registry_entry_id:" << registry_entry_id << std::endl; },
+      .error_occurred = [](const auto& message, auto result) { std::cerr << "error_occurred " << message << " " << result << std::endl; },
   });
 
   hid_manager->async_start();
@@ -75,6 +70,10 @@ int main() {
 
   // ============================================================
 
+  auto stopped = pqrs::make_thread_wait();
+  hid_manager->async_stop([stopped] { stopped->notify(); });
+  stopped->wait_notice();
+  subscription.reset();
   hid_manager = nullptr;
 
   run_loop_thread->terminate();

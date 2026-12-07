@@ -1,4 +1,5 @@
 #include <boost/ut.hpp>
+#include <future>
 #include <pqrs/osx/iokit_hid_manager.hpp>
 
 namespace pqrs::osx {
@@ -13,6 +14,10 @@ struct iokit_hid_manager_test_access final {
 
   static void notify_terminated(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
     manager.notify_device_terminated(id);
+  }
+
+  static void notify_error(iokit_hid_manager& manager, const std::string& message, kern_return result) {
+    manager.notify_error(message, result);
   }
 
   static bool match_recorded(const iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
@@ -37,17 +42,30 @@ int main() {
     bool match_cleared_during_callback = false;
     size_t match_count = 0;
     size_t termination_count = 0;
+    size_t error_count = 0;
+    size_t error_only_count = 0;
+    bool error_payload_received = false;
 
     {
       iokit_hid_manager manager(dispatcher, run_loop_thread, {});
-      manager.device_matched.connect([&](auto id, const auto&) {
-        ++match_count;
-        match_recorded_during_callback = id == announced_id && test_access::match_recorded(manager, id);
+      const iokit_hid_manager::handlers callbacks{
+          .device_matched = [&](auto id, const auto&) {
+            ++match_count;
+            match_recorded_during_callback = id == announced_id && test_access::match_recorded(manager, id); },
+          .device_terminated = [&](auto id) {
+            ++termination_count;
+            match_cleared_during_callback = id == announced_id && !test_access::match_recorded(manager, id); },
+          .error_occurred = [&](const auto& message, auto result) {
+            ++error_count;
+            error_payload_received = message == "test error" && result.get() == kIOReturnError && dispatcher->dispatcher_thread(); },
+      };
+      auto subscription = manager.connect(callbacks);
+      auto error_only = manager.connect({
+          .error_occurred = [&](const auto&, auto) { ++error_only_count; },
       });
-      manager.device_terminated.connect([&](auto id) {
-        ++termination_count;
-        match_cleared_during_callback = id == announced_id && !test_access::match_recorded(manager, id);
-      });
+      expect(subscription.connected());
+      expect(error_only.connected());
+      expect(!manager.connect({}).connected());
 
       auto object_id = pqrs::dispatcher::make_new_object_id();
       dispatcher->attach(object_id);
@@ -61,6 +79,16 @@ int main() {
         test_access::add_device(manager, unannounced_id);
         test_access::notify_terminated(manager, unannounced_id);
         test_access::notify_matched(manager, unannounced_id);
+        test_access::notify_error(manager, "test error", kIOReturnError);
+      });
+
+      subscription.reset();
+      dispatcher->attach(object_id);
+      dispatcher->detach(object_id, [&] {
+        test_access::add_device(manager, announced_id);
+        test_access::notify_matched(manager, announced_id);
+        test_access::notify_terminated(manager, announced_id);
+        test_access::notify_error(manager, "test error", kIOReturnError);
       });
     }
 
@@ -68,6 +96,89 @@ int main() {
     expect(match_cleared_during_callback);
     expect(eq(match_count, size_t{1}));
     expect(eq(termination_count, size_t{1}));
+    expect(eq(error_count, size_t{1}));
+    expect(eq(error_only_count, size_t{2}));
+    expect(error_payload_received);
+
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "destroying the manager during a notification skips later subscriptions"_test = [] {
+    using namespace pqrs::osx;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    auto manager = std::make_unique<iokit_hid_manager>(dispatcher, run_loop_thread,
+                                                       std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{});
+    auto destroy_manager = manager->connect({
+        .error_occurred = [&](const auto&, auto) { manager.reset(); },
+    });
+    bool later_subscription_called = false;
+    auto later_subscription = manager->connect({
+        .error_occurred = [&](const auto&, auto) { later_subscription_called = true; },
+    });
+
+    auto object_id = pqrs::dispatcher::make_new_object_id();
+    dispatcher->attach(object_id);
+    dispatcher->detach(object_id, [&] {
+      iokit_hid_manager_test_access::notify_error(*manager, "test error", kIOReturnError);
+    });
+
+    expect(!manager);
+    expect(!later_subscription_called);
+    expect(!destroy_manager.connected());
+    expect(!later_subscription.connected());
+
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+  };
+
+  "stop completions wait for service monitor shutdown"_test = [] {
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
+    const auto matching = pqrs::cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(IOServiceMatching("pqrs_iokit_hid_manager_test")));
+
+    {
+      pqrs::osx::iokit_hid_manager manager(dispatcher, run_loop_thread, {matching, matching});
+      auto entered = std::make_shared<std::promise<void>>();
+      std::promise<void> resume;
+      auto gate = resume.get_future().share();
+      run_loop_thread->enqueue(^{
+        entered->set_value();
+        gate.wait();
+      });
+      entered->get_future().wait();
+
+      manager.async_start();
+      std::promise<bool> first;
+      std::promise<bool> second;
+      auto first_completion = first.get_future();
+      auto second_completion = second.get_future();
+      manager.async_stop([&] { first.set_value(dispatcher->dispatcher_thread()); });
+      manager.async_stop([&] { second.set_value(dispatcher->dispatcher_thread()); });
+
+      auto object_id = pqrs::dispatcher::make_new_object_id();
+      dispatcher->attach(object_id);
+      std::promise<void> processed;
+      dispatcher->enqueue(object_id, [&] { processed.set_value(); });
+      processed.get_future().wait();
+
+      const auto first_before_resume = first_completion.wait_for(0s);
+      const auto second_before_resume = second_completion.wait_for(0s);
+      resume.set_value();
+      expect(first_before_resume == std::future_status::timeout);
+      expect(second_before_resume == std::future_status::timeout);
+      if (!expect(first_completion.wait_for(5s) == std::future_status::ready) ||
+          !expect(second_completion.wait_for(5s) == std::future_status::ready)) {
+        std::abort();
+      }
+      expect(first_completion.get());
+      expect(second_completion.get());
+      dispatcher->detach(object_id);
+    }
 
     run_loop_thread->terminate();
     dispatcher->terminate();
@@ -96,12 +207,9 @@ int main() {
                                                                         run_loop_thread,
                                                                         matching_dictionaries);
 
-      hid_manager->device_matched.connect([](auto&& registry_entry_id, auto&& device_ptr) {
-        // std::cout << "device_matched registry_entry_id:" << registry_entry_id << std::endl;
-      });
-
-      hid_manager->device_terminated.connect([](auto&& registry_entry_id) {
-        // std::cout << "device_terminated registry_entry_id:" << registry_entry_id << std::endl;
+      auto subscription = hid_manager->connect({
+          .device_matched = [](auto, const auto&) {},
+          .device_terminated = [](auto) {},
       });
 
       hid_manager->async_start();
@@ -119,20 +227,10 @@ int main() {
         wait->wait_notice();
       }
 
+      auto stopped = pqrs::make_thread_wait();
+      hid_manager->async_stop([stopped] { stopped->notify(); });
+      stopped->wait_notice();
       hid_manager = nullptr;
-
-      // wait until iokit_hid_manager is stopped.
-      {
-        auto wait = pqrs::make_thread_wait();
-
-        dispatcher->enqueue(
-            object_id,
-            [wait] {
-              wait->notify();
-            });
-
-        wait->wait_notice();
-      }
     }
 
     std::cout << std::endl;
