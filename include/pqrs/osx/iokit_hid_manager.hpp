@@ -101,7 +101,9 @@ public:
 
   [[nodiscard]] bool async_stop(stop_completion_handler&& completion = {}) {
     if (!completion) {
-      return enqueue_to_dispatcher([this] { stop(nullptr); });
+      return enqueue_to_dispatcher([this] {
+        stop(nullptr);
+      });
     }
 
     auto request = std::make_shared<queued_stop_request>();
@@ -236,7 +238,10 @@ private:
       return state->signal.connect([weak, stored = std::move(stored)](const notification& event, std::exception_ptr& first_error) {
         if (auto state = weak.lock(); state && state->active.load()) {
           try {
-            std::visit([&](const auto& payload) { payload.deliver(*stored); }, event);
+            std::visit([&](const auto& payload) {
+              payload.deliver(*stored);
+            },
+                       event);
           } catch (...) {
             if (!first_error) {
               first_error = std::current_exception();
@@ -360,9 +365,15 @@ private:
                                                                                                              run_loop_thread_,
                                                                                                              *matching_dictionaries_[index]);
         auto subscription = monitor->connect({
-            .service_matched = [this, index](auto id, const auto& service) { service_matched(index, id, service); },
-            .service_terminated = [this, index](auto id) { service_terminated(index, id); },
-            .error_occurred = [this](const auto& message, auto result) { notify_error(message, result); },
+            .service_matched = [this, index](auto id, const auto& service) {
+              service_matched(index, id, service);
+            },
+            .service_terminated = [this, index](auto id) {
+              service_terminated(index, id);
+            },
+            .error_occurred = [this](const auto& message, auto result) {
+              notify_error(message, result);
+            },
         });
         service_monitors_.emplace_back(std::make_shared<service_subscription>(weak_dispatcher_, std::move(monitor), std::move(subscription)));
       }

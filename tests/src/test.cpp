@@ -22,7 +22,9 @@ std::atomic<port_shutdown_gate*> paused_port_shutdown{nullptr};
 
 void stop_and_wait(pqrs::osx::iokit_hid_manager& manager) {
   auto stopped = pqrs::make_thread_wait();
-  if (!manager.async_stop([stopped] { stopped->notify(); })) {
+  if (!manager.async_stop([stopped] {
+        stopped->notify();
+      })) {
     std::abort();
   }
   stopped->wait_notice();
@@ -150,7 +152,9 @@ int main() {
       std::promise<void>& work_ran;
 
       ~enqueue_on_destruction() {
-        dispatcher.enqueue(object_id, [promise = &work_ran] { promise->set_value(); });
+        dispatcher.enqueue(object_id, [promise = &work_ran] {
+          promise->set_value();
+        });
       }
     };
 
@@ -177,7 +181,9 @@ int main() {
     std::promise<void> work_ran;
     bool completed = false;
     auto capture = std::make_shared<enqueue_on_destruction>(*dispatcher, object_id, work_ran);
-    const auto accepted = manager->async_stop([capture = std::move(capture), &completed] { completed = true; });
+    const auto accepted = manager->async_stop([capture = std::move(capture), &completed] {
+      completed = true;
+    });
     proceed.set_value();
 
     expect(accepted);
@@ -201,9 +207,13 @@ int main() {
       dispatcher->terminate();
 
       bool completed = false;
-      const pqrs::osx::iokit_hid_manager::stop_completion_handler completion = [&] { completed = true; };
+      const pqrs::osx::iokit_hid_manager::stop_completion_handler completion = [&] {
+        completed = true;
+      };
       expect(!manager.async_stop(completion));
-      expect(!manager.async_stop([&] { completed = true; }));
+      expect(!manager.async_stop([&] {
+        completed = true;
+      }));
       expect(!completed);
     }
     run_loop_thread->terminate();
@@ -223,8 +233,12 @@ int main() {
       size_t matches = 0;
       size_t terminations = 0;
       auto subscription = manager.connect({
-          .device_matched = [&](auto, const auto&) { ++matches; },
-          .device_terminated = [&](auto) { ++terminations; },
+          .device_matched = [&](auto, const auto&) {
+            ++matches;
+          },
+          .device_terminated = [&](auto) {
+            ++terminations;
+          },
       });
 
       auto object_id = pqrs::dispatcher::make_new_object_id();
@@ -239,7 +253,10 @@ int main() {
       dispatcher->attach(object_id);
       const auto match_time = pqrs::dispatcher::time_point(1s);
       auto matched = pqrs::make_thread_wait();
-      dispatcher->enqueue(object_id, [matched] { matched->notify(); }, match_time);
+      dispatcher->enqueue(object_id, [matched] {
+        matched->notify();
+      },
+                          match_time);
       time_source->set_now(match_time);
       dispatcher->invoke();
       matched->wait_notice();
@@ -284,17 +301,22 @@ int main() {
       const iokit_hid_manager::handlers callbacks{
           .device_matched = [&](auto id, const auto&) {
             ++match_count;
-            match_recorded_during_callback = id == announced_id && test_access::match_recorded(manager, id); },
+            match_recorded_during_callback = id == announced_id && test_access::match_recorded(manager, id);
+          },
           .device_terminated = [&](auto id) {
             ++termination_count;
-            match_cleared_during_callback = id == announced_id && !test_access::match_recorded(manager, id); },
+            match_cleared_during_callback = id == announced_id && !test_access::match_recorded(manager, id);
+          },
           .error_occurred = [&](const auto& message, auto result) {
             ++error_count;
-            error_payload_received = message == "test error" && result.get() == kIOReturnError && dispatcher->dispatcher_thread(); },
+            error_payload_received = message == "test error" && result.get() == kIOReturnError && dispatcher->dispatcher_thread();
+          },
       };
       auto subscription = manager.connect(callbacks);
       auto error_only = manager.connect({
-          .error_occurred = [&](const auto&, auto) { ++error_only_count; },
+          .error_occurred = [&](const auto&, auto) {
+            ++error_only_count;
+          },
       });
       expect(subscription.connected());
       expect(error_only.connected());
@@ -345,11 +367,15 @@ int main() {
     auto manager = std::make_unique<iokit_hid_manager>(dispatcher, run_loop_thread,
                                                        std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{});
     auto destroy_manager = manager->connect({
-        .error_occurred = [&](const auto&, auto) { manager.reset(); },
+        .error_occurred = [&](const auto&, auto) {
+          manager.reset();
+        },
     });
     bool later_subscription_called = false;
     auto later_subscription = manager->connect({
-        .error_occurred = [&](const auto&, auto) { later_subscription_called = true; },
+        .error_occurred = [&](const auto&, auto) {
+          later_subscription_called = true;
+        },
     });
 
     auto object_id = pqrs::dispatcher::make_new_object_id();
@@ -375,7 +401,9 @@ int main() {
     {
       iokit_hid_manager manager(dispatcher, run_loop_thread, {});
       auto first = manager.connect({
-          .error_occurred = [](const auto&, auto) { throw std::runtime_error("first"); },
+          .error_occurred = [](const auto&, auto) {
+            throw std::runtime_error("first");
+          },
       });
       size_t later_calls = 0;
       auto second = manager.connect({
@@ -385,7 +413,9 @@ int main() {
           },
       });
       auto last = manager.connect({
-          .error_occurred = [&](const auto&, auto) { ++later_calls; },
+          .error_occurred = [&](const auto&, auto) {
+            ++later_calls;
+          },
       });
 
       bool caught_first = false;
@@ -417,7 +447,9 @@ int main() {
       iokit_hid_manager manager(dispatcher, run_loop_thread, {}, 10s);
       std::vector<pqrs::dispatcher::time_point> match_times;
       auto subscription = manager.connect({
-          .device_matched = [&](auto, const auto&) { match_times.push_back(time_source->now()); },
+          .device_matched = [&](auto, const auto&) {
+            match_times.push_back(time_source->now());
+          },
       });
       const auto id = iokit_registry_entry_id::value_t(1);
       auto object_id = pqrs::dispatcher::make_new_object_id();
@@ -428,7 +460,9 @@ int main() {
         auto done = pqrs::make_thread_wait();
         dispatcher->enqueue(object_id, [&, done] {
           function();
-          done->notify(); }, when);
+          done->notify();
+        },
+                            when);
         time_source->set_now(when);
         dispatcher->invoke();
         done->wait_notice();
@@ -505,7 +539,9 @@ int main() {
       port_retry_observed.store(&unexpected_retry);
       auto failed = pqrs::make_thread_wait();
       auto subscription = manager.connect({
-          .error_occurred = [failed](const auto&, auto) { failed->notify(); },
+          .error_occurred = [failed](const auto&, auto) {
+            failed->notify();
+          },
       });
       manager.async_start();
       failed->wait_notice();
@@ -518,7 +554,9 @@ int main() {
       auto object_id = pqrs::dispatcher::make_new_object_id();
       dispatcher->attach(object_id);
       auto dispatcher_barrier = pqrs::make_thread_wait();
-      dispatcher->enqueue(object_id, [dispatcher_barrier] { dispatcher_barrier->notify(); });
+      dispatcher->enqueue(object_id, [dispatcher_barrier] {
+        dispatcher_barrier->notify();
+      });
       dispatcher_barrier->wait_notice();
 
       stop_and_wait(manager);
@@ -526,7 +564,10 @@ int main() {
       const auto after_retry = pqrs::dispatcher::time_point(2s);
       time_source->set_now(after_retry);
       auto checked = pqrs::make_thread_wait();
-      dispatcher->enqueue(object_id, [checked] { checked->notify(); }, after_retry);
+      dispatcher->enqueue(object_id, [checked] {
+        checked->notify();
+      },
+                          after_retry);
       checked->wait_notice();
       auto loop_checked = pqrs::make_thread_wait();
       run_loop_thread->enqueue(^{ loop_checked->notify(); });
@@ -558,11 +599,13 @@ int main() {
           .device_matched = [&](auto matched_id, const auto& device) {
             if (matched_id == id && device) {
               ++matches;
-            } },
+            }
+          },
           .error_occurred = [&](const auto& message, auto result) {
             if (message.find("IOHIDDeviceCreate") != std::string::npos && result.get() == kIOReturnError) {
               ++errors;
-            } },
+            }
+          },
       });
       auto object_id = pqrs::dispatcher::make_new_object_id();
       dispatcher->attach(object_id);
@@ -570,7 +613,9 @@ int main() {
         auto done = pqrs::make_thread_wait();
         dispatcher->enqueue(object_id, [&, done] {
           function();
-          done->notify(); }, when);
+          done->notify();
+        },
+                            when);
         time_source->set_now(when);
         dispatcher->invoke();
         done->wait_notice();
@@ -628,15 +673,21 @@ int main() {
       std::promise<bool> second;
       auto first_completion = first.get_future();
       auto second_completion = second.get_future();
-      if (!manager.async_stop([&] { first.set_value(dispatcher->dispatcher_thread()); }) ||
-          !manager.async_stop([&] { second.set_value(dispatcher->dispatcher_thread()); })) {
+      if (!manager.async_stop([&] {
+            first.set_value(dispatcher->dispatcher_thread());
+          }) ||
+          !manager.async_stop([&] {
+            second.set_value(dispatcher->dispatcher_thread());
+          })) {
         std::abort();
       }
 
       auto object_id = pqrs::dispatcher::make_new_object_id();
       dispatcher->attach(object_id);
       std::promise<void> processed;
-      dispatcher->enqueue(object_id, [&] { processed.set_value(); });
+      dispatcher->enqueue(object_id, [&] {
+        processed.set_value();
+      });
       processed.get_future().wait();
 
       const auto first_before_resume = first_completion.wait_for(0s);
@@ -686,14 +737,18 @@ int main() {
 
       auto first_stopped = pqrs::make_thread_wait();
       auto second_stopped = pqrs::make_thread_wait();
-      if (!manager.async_stop([first_stopped] { first_stopped->notify(); })) {
+      if (!manager.async_stop([first_stopped] {
+            first_stopped->notify();
+          })) {
         std::abort();
       }
       manager.async_start();
       dispatcher->enqueue(object_id, [&] {
         // Queue the second stop before the first can finish, but hold its
         // dispatcher task until the restarted monitor has registered.
-        if (!manager.async_stop([second_stopped] { second_stopped->notify(); })) {
+        if (!manager.async_stop([second_stopped] {
+              second_stopped->notify();
+            })) {
           std::abort();
         }
         auto restarted = pqrs::make_thread_wait();
