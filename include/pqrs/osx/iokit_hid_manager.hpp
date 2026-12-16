@@ -440,9 +440,11 @@ private:
                                                    run_loop_thread_,
                                                    *matching_dictionaries_[index]);
         if (!created) {
-          enqueue_to_dispatcher([this] {
-            start();
-          }, when_now() + std::chrono::seconds(1));
+          enqueue_to_dispatcher(
+              [this] {
+                start();
+              },
+              when_now() + std::chrono::seconds(1));
           callback_state_->notify_error("Failed to create IOKit service monitor", kIOReturnNoMemory);
           return;
         }
@@ -484,10 +486,10 @@ private:
 };
 
 inline iokit_hid_manager::iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-                                           pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
-                                           std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries,
-                                           handlers callbacks,
-                                           pqrs::dispatcher::duration device_matched_delay)
+                                            pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
+                                            std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries,
+                                            handlers callbacks,
+                                            pqrs::dispatcher::duration device_matched_delay)
     : dispatcher_client(weak_dispatcher),
       run_loop_thread_(run_loop_thread),
       matching_dictionaries_(std::move(matching_dictionaries)),

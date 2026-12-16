@@ -1,9 +1,9 @@
-#include <pqrs/thread_wait.hpp>
 #include <boost/ut.hpp>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <future>
 #include <pqrs/osx/iokit_hid_manager.hpp>
+#include <pqrs/thread_wait.hpp>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -14,8 +14,8 @@ class test_dispatcher_client final {
   class client final : public pqrs::dispatcher::dispatcher_client {
   public:
     explicit client(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher)
-      : dispatcher_client(std::move(dispatcher)) {
-  }
+        : dispatcher_client(std::move(dispatcher)) {
+    }
     using dispatcher_client::detach_from_dispatcher;
 
     ~client() override {
@@ -66,8 +66,8 @@ extern "C" CFNumberRef CFNumberCreate(CFAllocatorRef allocator, CFNumberType typ
 }
 
 extern "C" CFPropertyListRef CFPropertyListCreateDeepCopy(CFAllocatorRef allocator,
-                                                            CFPropertyListRef property_list,
-                                                            CFOptionFlags mutability_option) {
+                                                          CFPropertyListRef property_list,
+                                                          CFOptionFlags mutability_option) {
   if (property_list_copy_failure_after >= 0 && property_list_copy_failure_after-- == 0) {
     return nullptr;
   }
@@ -168,7 +168,7 @@ int main() {
     using namespace pqrs::osx;
     namespace hid = pqrs::hid;
     auto matching = iokit_hid_manager::make_matching_dictionary(hid::usage_page::generic_desktop,
-                                                                 hid::usage::generic_desktop::keyboard);
+                                                                hid::usage::generic_desktop::keyboard);
     expect(matching);
     expect(CFDictionaryContainsKey(*matching, CFSTR(kIOHIDDeviceUsagePageKey)));
     expect(CFDictionaryContainsKey(*matching, CFSTR(kIOHIDDeviceUsageKey)));
@@ -240,13 +240,14 @@ int main() {
     size_t terminations = 0;
     {
       auto manager = iokit_hid_manager::make(dispatcher, run_loop_thread, {}, {
-          .device_matched = [&](auto, const auto&) {
-            ++matches;
-          },
-          .device_terminated = [&](auto) {
-            ++terminations;
-          },
-      }, 1s);
+                                                                                  .device_matched = [&](auto, const auto&) {
+                                                                                    ++matches;
+                                                                                  },
+                                                                                  .device_terminated = [&](auto) {
+                                                                                    ++terminations;
+                                                                                  },
+                                                                              },
+                                             1s);
       using test_access = iokit_hid_manager_test_access;
 
       test_dispatcher_client object_id(dispatcher);
@@ -263,7 +264,7 @@ int main() {
       object_id.enqueue([matched] {
         matched->notify();
       },
-                          match_time);
+                        match_time);
       time_source->set_now(match_time);
       dispatcher->invoke();
       matched->wait_notice();
@@ -305,19 +306,19 @@ int main() {
     {
       iokit_hid_manager* manager_ptr = nullptr;
       auto manager = iokit_hid_manager::make(dispatcher, run_loop_thread, {}, {
-          .device_matched = [&](auto id, const auto&) {
-            ++match_count;
-            match_recorded_during_callback = id == announced_id && test_access::match_recorded(*manager_ptr, id);
-          },
-          .device_terminated = [&](auto id) {
-            ++termination_count;
-            match_cleared_during_callback = id == announced_id && !test_access::match_recorded(*manager_ptr, id);
-          },
-          .error_occurred = [&](const auto& message, auto result) {
-            ++error_count;
-            error_payload_received = message == "test error" && result.get() == kIOReturnError && dispatcher->dispatcher_thread();
-          },
-      });
+                                                                                  .device_matched = [&](auto id, const auto&) {
+                                                                                    ++match_count;
+                                                                                    match_recorded_during_callback = id == announced_id && test_access::match_recorded(*manager_ptr, id);
+                                                                                  },
+                                                                                  .device_terminated = [&](auto id) {
+                                                                                    ++termination_count;
+                                                                                    match_cleared_during_callback = id == announced_id && !test_access::match_recorded(*manager_ptr, id);
+                                                                                  },
+                                                                                  .error_occurred = [&](const auto& message, auto result) {
+                                                                                    ++error_count;
+                                                                                    error_payload_received = message == "test error" && result.get() == kIOReturnError && dispatcher->dispatcher_thread();
+                                                                                  },
+                                                                              });
       manager_ptr = manager.get();
 
       test_dispatcher_client object_id(dispatcher);
@@ -333,7 +334,6 @@ int main() {
         test_access::notify_matched(*manager, unannounced_id);
         test_access::notify_error(*manager, "test error", kIOReturnError);
       });
-
     }
 
     expect(match_recorded_during_callback);
@@ -359,14 +359,14 @@ int main() {
     auto may_return = release.get_future();
     size_t calls = 0;
     auto manager = iokit_hid_manager::make(dispatcher, run_loop_thread,
-                                                       std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{},
-                                                       iokit_hid_manager::handlers{
-                                                           .error_occurred = [&](const auto&, auto) {
-                                                             ++calls;
-                                                             entered.set_value();
-                                                             may_return.wait();
-                                                           },
-                                                       });
+                                           std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{},
+                                           iokit_hid_manager::handlers{
+                                               .error_occurred = [&](const auto&, auto) {
+                                                 ++calls;
+                                                 entered.set_value();
+                                                 may_return.wait();
+                                               },
+                                           });
     auto late_notification = iokit_hid_manager_test_access::retained_error_notification(*manager);
     test_dispatcher_client object_id(dispatcher);
     object_id.enqueue([&] {
@@ -404,10 +404,10 @@ int main() {
     auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>();
     {
       auto manager = iokit_hid_manager::make(dispatcher, run_loop_thread, {}, {
-          .error_occurred = [](const auto&, auto) {
-            throw std::runtime_error("first");
-          },
-      });
+                                                                                  .error_occurred = [](const auto&, auto) {
+                                                                                    throw std::runtime_error("first");
+                                                                                  },
+                                                                              });
 
       bool caught_first = false;
       test_dispatcher_client object_id(dispatcher);
@@ -436,13 +436,13 @@ int main() {
       std::vector<pqrs::dispatcher::time_point> match_times;
       auto make_manager = [&] {
         return iokit_hid_manager::make(dispatcher, run_loop_thread,
-                                                   std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{},
-                                                   iokit_hid_manager::handlers{
-                                                       .device_matched = [&](auto, const auto&) {
-                                                         match_times.push_back(time_source->now());
-                                                       },
-                                                   },
-                                                   10s);
+                                       std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{},
+                                       iokit_hid_manager::handlers{
+                                           .device_matched = [&](auto, const auto&) {
+                                             match_times.push_back(time_source->now());
+                                           },
+                                       },
+                                       10s);
       };
       auto manager = make_manager();
       const auto id = iokit_registry_entry_id::value_t(1);
@@ -455,7 +455,7 @@ int main() {
           function();
           done->notify();
         },
-                            when);
+                          when);
         time_source->set_now(when);
         dispatcher->invoke();
         done->wait_notice();
@@ -498,12 +498,12 @@ int main() {
       port_retry_observed.store(&retry_observed);
       size_t error_count = 0;
       auto manager = pqrs::osx::iokit_hid_manager::make(dispatcher, run_loop_thread, {matching, matching}, {
-          .error_occurred = [&](const auto& message, auto) {
-            if (message.find("IONotificationPortCreate") != std::string::npos) {
-              ++error_count;
-            }
-          },
-      });
+                                                                                                               .error_occurred = [&](const auto& message, auto) {
+                                                                                                                 if (message.find("IONotificationPortCreate") != std::string::npos) {
+                                                                                                                   ++error_count;
+                                                                                                                 }
+                                                                                                               },
+                                                                                                           });
       expect(manager->async_start());
       const auto retry_status = retry.wait_for(5s);
       port_retry_observed.store(nullptr);
@@ -530,12 +530,12 @@ int main() {
       port_retry_observed.store(&unexpected_retry);
       auto failed = pqrs::make_thread_wait();
       auto manager = pqrs::osx::iokit_hid_manager::make(dispatcher, run_loop_thread,
-                                                                     std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{matching},
-                                                                     pqrs::osx::iokit_hid_manager::handlers{
-          .error_occurred = [failed](const auto&, auto) {
-            failed->notify();
-          },
-      });
+                                                        std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{matching},
+                                                        pqrs::osx::iokit_hid_manager::handlers{
+                                                            .error_occurred = [failed](const auto&, auto) {
+                                                              failed->notify();
+                                                            },
+                                                        });
       expect(manager->async_start());
       failed->wait_notice();
 
@@ -559,7 +559,7 @@ int main() {
       object_id.enqueue([checked] {
         checked->notify();
       },
-                          after_retry);
+                        after_retry);
       checked->wait_notice();
       auto loop_checked = pqrs::make_thread_wait();
       run_loop_thread->enqueue(^{ loop_checked->notify(); });
@@ -587,17 +587,18 @@ int main() {
       size_t matches = 0;
       size_t errors = 0;
       auto manager = iokit_hid_manager::make(dispatcher, run_loop_thread, {}, {
-          .device_matched = [&](auto matched_id, const auto& device) {
-            if (matched_id == id && device) {
-              ++matches;
-            }
-          },
-          .error_occurred = [&](const auto& message, auto result) {
-            if (message.find("IOHIDDeviceCreate") != std::string::npos && result.get() == kIOReturnError) {
-              ++errors;
-            }
-          },
-      }, 100ms);
+                                                                                  .device_matched = [&](auto matched_id, const auto& device) {
+                                                                                    if (matched_id == id && device) {
+                                                                                      ++matches;
+                                                                                    }
+                                                                                  },
+                                                                                  .error_occurred = [&](const auto& message, auto result) {
+                                                                                    if (message.find("IOHIDDeviceCreate") != std::string::npos && result.get() == kIOReturnError) {
+                                                                                      ++errors;
+                                                                                    }
+                                                                                  },
+                                                                              },
+                                             100ms);
       test_dispatcher_client object_id(dispatcher);
       auto run_at = [&](auto when, auto function) {
         auto done = pqrs::make_thread_wait();
@@ -605,7 +606,7 @@ int main() {
           function();
           done->notify();
         },
-                            when);
+                          when);
         time_source->set_now(when);
         dispatcher->invoke();
         done->wait_notice();
@@ -659,12 +660,12 @@ int main() {
       matching_dictionaries.emplace_back(matching_dictionary);
 
       auto hid_manager = pqrs::osx::iokit_hid_manager::make(dispatcher,
-                                                                        run_loop_thread,
-                                                                        matching_dictionaries,
-                                                                        pqrs::osx::iokit_hid_manager::handlers{
-          .device_matched = [](auto, const auto&) {},
-          .device_terminated = [](auto) {},
-      });
+                                                            run_loop_thread,
+                                                            matching_dictionaries,
+                                                            pqrs::osx::iokit_hid_manager::handlers{
+                                                                .device_matched = [](auto, const auto&) {},
+                                                                .device_terminated = [](auto) {},
+                                                            });
 
       expect(hid_manager->async_start());
 

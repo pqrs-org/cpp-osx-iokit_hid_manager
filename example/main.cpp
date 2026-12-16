@@ -2,11 +2,11 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
-#include <utility>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <pqrs/osx/iokit_hid_device.hpp>
 #include <pqrs/osx/iokit_hid_manager.hpp>
 #include <pthread.h>
+#include <utility>
 
 int main() {
   // The worker threads inherit this mask. The main thread handles SIGINT
@@ -67,10 +67,10 @@ int main() {
   };
 
   auto hid_manager = pqrs::osx::iokit_hid_manager::make(dispatcher,
-                                                       run_loop_thread,
-                                                       matching_dictionaries,
-                                                       std::move(callbacks),
-                                                       std::chrono::milliseconds(1000));
+                                                        run_loop_thread,
+                                                        matching_dictionaries,
+                                                        std::move(callbacks),
+                                                        std::chrono::milliseconds(1000));
 
   if (!hid_manager) {
     std::cerr << "Failed to create the HID manager." << std::endl;
