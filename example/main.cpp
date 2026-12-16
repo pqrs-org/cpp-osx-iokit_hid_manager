@@ -2,6 +2,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <pqrs/osx/iokit_hid_device.hpp>
 #include <pqrs/osx/iokit_hid_manager.hpp>
@@ -41,12 +42,7 @@ int main() {
           pqrs::hid::usage_page::apple_vendor),
   };
 
-  auto hid_manager = std::make_shared<pqrs::osx::iokit_hid_manager>(dispatcher,
-                                                                    run_loop_thread,
-                                                                    matching_dictionaries,
-                                                                    std::chrono::milliseconds(1000));
-
-  auto subscription = hid_manager->connect({
+  pqrs::osx::iokit_hid_manager::handlers callbacks{
       .device_matched = [](auto registry_entry_id, const auto& device_ptr) {
         std::cout << "device_matched registry_entry_id:" << registry_entry_id << std::endl;
 
@@ -68,7 +64,13 @@ int main() {
       .error_occurred = [](const auto& message, auto result) {
         std::cerr << "error_occurred " << message << " " << result << std::endl;
       },
-  });
+  };
+
+  auto hid_manager = std::make_shared<pqrs::osx::iokit_hid_manager>(dispatcher,
+                                                                    run_loop_thread,
+                                                                    matching_dictionaries,
+                                                                    std::move(callbacks),
+                                                                    std::chrono::milliseconds(1000));
 
   hid_manager->async_start();
 
@@ -84,16 +86,6 @@ int main() {
 
   // ============================================================
 
-  auto stopped = pqrs::make_thread_wait();
-  const auto stop_requested = hid_manager->async_stop([stopped] {
-    stopped->notify();
-  });
-  if (stop_requested) {
-    stopped->wait_notice();
-  } else {
-    std::cerr << "Failed to submit the HID manager stop request." << std::endl;
-  }
-  subscription.reset();
   hid_manager = nullptr;
 
   run_loop_thread->terminate();
@@ -104,5 +96,5 @@ int main() {
 
   std::cout << "finished" << std::endl;
 
-  return wait_error == 0 && stop_requested ? EXIT_SUCCESS : EXIT_FAILURE;
+  return wait_error == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
