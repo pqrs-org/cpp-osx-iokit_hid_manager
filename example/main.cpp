@@ -66,13 +66,26 @@ int main() {
       },
   };
 
-  auto hid_manager = std::make_shared<pqrs::osx::iokit_hid_manager>(dispatcher,
-                                                                    run_loop_thread,
-                                                                    matching_dictionaries,
-                                                                    std::move(callbacks),
-                                                                    std::chrono::milliseconds(1000));
+  auto hid_manager = pqrs::osx::iokit_hid_manager::make(dispatcher,
+                                                       run_loop_thread,
+                                                       matching_dictionaries,
+                                                       std::move(callbacks),
+                                                       std::chrono::milliseconds(1000));
 
-  hid_manager->async_start();
+  if (!hid_manager) {
+    std::cerr << "Failed to create the HID manager." << std::endl;
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+    return EXIT_FAILURE;
+  }
+
+  if (!hid_manager->async_start()) {
+    std::cerr << "Failed to submit the HID manager start request." << std::endl;
+    hid_manager = nullptr;
+    run_loop_thread->terminate();
+    dispatcher->terminate();
+    return EXIT_FAILURE;
+  }
 
   // hid_manager->async_set_device_matched_delay(std::chrono::milliseconds(5000));
 

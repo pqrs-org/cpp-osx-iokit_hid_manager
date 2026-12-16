@@ -15,13 +15,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <new>
+#include <optional>
 #include <pqrs/cf/number.hpp>
 #include <pqrs/gsl.hpp>
 #include <pqrs/hid.hpp>
 #include <pqrs/osx/iokit_service_monitor.hpp>
 #include <pqrs/signal_slot/scoped_connection.hpp>
-#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -59,68 +58,88 @@ public:
   iokit_hid_manager(const iokit_hid_manager&) = delete;
 
   // Snapshot matching dictionaries and own the handlers for this manager's
-  // lifetime. Omitted handlers are ignored. Handlers run on the dispatcher;
-  // destroying the manager from a handler aborts. Exceptions propagate to the
+  // lifetime. Null dictionaries are ignored. Return nullptr if a non-null
+  // dictionary is invalid or cannot be copied. Standard C++ allocation
+  // failures may still throw. Handlers run on the dispatcher; destroying the
+  // manager from a handler aborts. Handler exceptions propagate to the
   // dispatcher's execution wrapper after the current notification.
-  // A non-null dictionary that is not a property list throws here.
-  iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-                    pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
-                    const std::vector<cf::cf_ptr<CFDictionaryRef>>& matching_dictionaries,
-                    handlers callbacks,
-                    pqrs::dispatcher::duration device_matched_delay = pqrs::dispatcher::duration(0));
+  [[nodiscard]] static std::unique_ptr<iokit_hid_manager> make(
+      std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
+      pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
+      const std::vector<cf::cf_ptr<CFDictionaryRef>>& matching_dictionaries,
+      handlers callbacks,
+      pqrs::dispatcher::duration device_matched_delay = pqrs::dispatcher::duration(0)) {
+    auto snapshots = snapshot_matching_dictionaries(matching_dictionaries);
+    if (!snapshots) {
+      return nullptr;
+    }
+    return std::unique_ptr<iokit_hid_manager>(new iokit_hid_manager(
+        std::move(weak_dispatcher), run_loop_thread, std::move(*snapshots),
+        std::move(callbacks), device_matched_delay));
+  }
 
   // Destruction waits for an invocation already in progress on another thread.
   // Destruction from one of this manager's handlers aborts.
   // Native cleanup is scheduled asynchronously on the supplied run loop.
   ~iokit_hid_manager() override;
 
-  // A monitor that fails to start retries automatically until it starts or is destroyed.
-  void async_start() {
-    enqueue_to_dispatcher([this] {
+  // Returns whether the start request was accepted by the dispatcher, not
+  // whether IOKit monitoring started. A failed monitor start retries until
+  // it succeeds or the manager is destroyed.
+  [[nodiscard]] bool async_start() {
+    return enqueue_to_dispatcher([this] {
       start();
     });
   }
 
   void async_set_device_matched_delay(pqrs::dispatcher::duration value);
 
+  // Return nullptr if the dictionary or any required number cannot be created.
   [[nodiscard]] static cf::cf_ptr<CFDictionaryRef> make_matching_dictionary(hid::usage_page::value_t hid_usage_page,
                                                                             hid::usage::value_t hid_usage) {
-    if (auto matching_dictionary = IOServiceMatching(kIOHIDDeviceKey)) {
-      if (auto number = cf::make_cf_number(type_safe::get(hid_usage_page))) {
-        CFDictionarySetValue(matching_dictionary,
-                             CFSTR(kIOHIDDeviceUsagePageKey),
-                             *number);
-      }
-      if (auto number = cf::make_cf_number(type_safe::get(hid_usage))) {
-        CFDictionarySetValue(matching_dictionary,
-                             CFSTR(kIOHIDDeviceUsageKey),
-                             *number);
-      }
-
-      return cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(matching_dictionary));
+    auto mutable_dictionary = IOServiceMatching(kIOHIDDeviceKey);
+    auto matching_dictionary = cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(mutable_dictionary));
+    if (!matching_dictionary) {
+      return nullptr;
     }
 
-    return nullptr;
+    auto page = cf::make_cf_number(type_safe::get(hid_usage_page));
+    auto usage = cf::make_cf_number(type_safe::get(hid_usage));
+    if (!page || !usage) {
+      return nullptr;
+    }
+
+    CFDictionarySetValue(mutable_dictionary, CFSTR(kIOHIDDeviceUsagePageKey), *page);
+    CFDictionarySetValue(mutable_dictionary, CFSTR(kIOHIDDeviceUsageKey), *usage);
+    return matching_dictionary;
   }
 
   [[nodiscard]] static cf::cf_ptr<CFDictionaryRef> make_matching_dictionary(hid::usage_page::value_t hid_usage_page) {
-    if (auto matching_dictionary = IOServiceMatching(kIOHIDDeviceKey)) {
-      if (auto number = cf::make_cf_number(type_safe::get(hid_usage_page))) {
-        CFDictionarySetValue(matching_dictionary,
-                             CFSTR(kIOHIDDeviceUsagePageKey),
-                             *number);
-      }
-
-      return cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(matching_dictionary));
+    auto mutable_dictionary = IOServiceMatching(kIOHIDDeviceKey);
+    auto matching_dictionary = cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(mutable_dictionary));
+    if (!matching_dictionary) {
+      return nullptr;
     }
 
-    return nullptr;
+    auto page = cf::make_cf_number(type_safe::get(hid_usage_page));
+    if (!page) {
+      return nullptr;
+    }
+
+    CFDictionarySetValue(mutable_dictionary, CFSTR(kIOHIDDeviceUsagePageKey), *page);
+    return matching_dictionary;
   }
 
 private:
   friend struct iokit_hid_manager_test_access;
 
-  static std::vector<cf::cf_ptr<CFDictionaryRef>> snapshot_matching_dictionaries(
+  iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
+                    pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
+                    std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries,
+                    handlers callbacks,
+                    pqrs::dispatcher::duration device_matched_delay);
+
+  static std::optional<std::vector<cf::cf_ptr<CFDictionaryRef>>> snapshot_matching_dictionaries(
       const std::vector<cf::cf_ptr<CFDictionaryRef>>& dictionaries) {
     std::vector<cf::cf_ptr<CFDictionaryRef>> snapshots;
     snapshots.reserve(dictionaries.size());
@@ -129,12 +148,12 @@ private:
         continue;
       }
       if (!CFPropertyListIsValid(*dictionary, kCFPropertyListBinaryFormat_v1_0)) {
-        throw std::invalid_argument("The IOKit matching dictionary must be a property list.");
+        return std::nullopt;
       }
       auto snapshot = cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(
           CFPropertyListCreateDeepCopy(kCFAllocatorDefault, *dictionary, kCFPropertyListImmutable)));
       if (!snapshot) {
-        throw std::bad_alloc();
+        return std::nullopt;
       }
       snapshots.push_back(std::move(snapshot));
     }
@@ -366,7 +385,7 @@ private:
   struct service_subscription final : private dispatcher::dispatcher_client,
                                       std::enable_shared_from_this<service_subscription> {
     service_subscription(const std::weak_ptr<dispatcher::dispatcher>& weak_dispatcher,
-                         pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor,
+                         std::unique_ptr<iokit_service_monitor> monitor,
                          signal_slot::scoped_connection subscription)
         : dispatcher_client(weak_dispatcher),
           subscription(std::move(subscription)),
@@ -390,7 +409,7 @@ private:
     // 3. The connection disconnects and waits for any selected callback.
     //    Manager destruction from its own handler is rejected before this step.
     signal_slot::scoped_connection subscription;
-    pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor;
+    std::unique_ptr<iokit_service_monitor> monitor;
 
   private:
     void start_monitor() {
@@ -415,14 +434,22 @@ private:
   // This method is executed in the dispatcher thread.
   void start() {
     if (service_monitors_.empty()) {
+      std::vector<pqrs::not_null_shared_ptr_t<service_subscription>> new_services;
       for (size_t index = 0; index < matching_dictionaries_.size(); ++index) {
-        pqrs::not_null_shared_ptr_t<iokit_service_monitor> monitor = std::make_shared<iokit_service_monitor>(weak_dispatcher_,
-                                                                                                             run_loop_thread_,
-                                                                                                             *matching_dictionaries_[index]);
+        auto created = iokit_service_monitor::make(weak_dispatcher_,
+                                                   run_loop_thread_,
+                                                   *matching_dictionaries_[index]);
+        if (!created) {
+          enqueue_to_dispatcher([this] {
+            start();
+          }, when_now() + std::chrono::seconds(1));
+          callback_state_->notify_error("Failed to create IOKit service monitor", kIOReturnNoMemory);
+          return;
+        }
         // A callback retains this state while it runs. Manager destruction
         // from a user handler is rejected before the connection is released.
         auto weak_state = std::weak_ptr(callback_state_);
-        auto subscription = monitor->connect({
+        auto subscription = created->connect({
             .service_matched = [weak_state, index](auto id, const auto& service) {
               if (auto state = weak_state.lock()) {
                 state->service_matched(index, id, service);
@@ -439,8 +466,9 @@ private:
               }
             },
         });
-        service_monitors_.emplace_back(std::make_shared<service_subscription>(weak_dispatcher_, std::move(monitor), std::move(subscription)));
+        new_services.emplace_back(std::make_shared<service_subscription>(weak_dispatcher_, std::move(created), std::move(subscription)));
       }
+      service_monitors_ = std::move(new_services);
     }
 
     for (const auto& service : service_monitors_) {
@@ -457,12 +485,12 @@ private:
 
 inline iokit_hid_manager::iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
                                            pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
-                                           const std::vector<cf::cf_ptr<CFDictionaryRef>>& matching_dictionaries,
+                                           std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries,
                                            handlers callbacks,
                                            pqrs::dispatcher::duration device_matched_delay)
     : dispatcher_client(weak_dispatcher),
       run_loop_thread_(run_loop_thread),
-      matching_dictionaries_(snapshot_matching_dictionaries(matching_dictionaries)),
+      matching_dictionaries_(std::move(matching_dictionaries)),
       notifications_(std::make_shared<notification_state>(std::move(callbacks))),
       callback_state_(std::make_shared<callback_state>(weak_dispatcher, notifications_, device_matched_delay)) {
   dispatcher_client_constructor_exception_guard_.initialize();
