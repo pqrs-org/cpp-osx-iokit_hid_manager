@@ -34,8 +34,8 @@ namespace pqrs::osx {
 // Caller                 | Dispatcher                 | CF run loop
 // async_start() ->       | create/start monitors ->   | register IOKit
 //                        | <- update; call handlers   | post IOKit event
-// ~manager() ->          | disconnect monitors ->     | schedule disposal
-//                        | release connections        | native cleanup
+// ~manager() ->          | disconnect monitors ->     | dispose IOKit
+//                        | wait for cleanup           |
 //
 // Device retries and delayed matches also run on the dispatcher. A monitor
 // callback retains callback_state while invoking handlers. Destruction from a
@@ -62,10 +62,11 @@ public:
   // dictionary is invalid or cannot be copied. Standard C++ allocation
   // failures may still throw. Handlers run on the dispatcher; destroying the
   // manager from a handler aborts. Handler exceptions propagate to the
-  // dispatcher's execution wrapper after the current notification.
+  // dispatcher's execution wrapper after the current notification. Initialize
+  // iokit_service_monitor's shared run loop before starting the manager, and
+  // terminate it after destroying all managers.
   [[nodiscard]] static std::unique_ptr<iokit_hid_manager> make(
       std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-      pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
       const std::vector<cf::cf_ptr<CFDictionaryRef>>& matching_dictionaries,
       handlers callbacks,
       pqrs::dispatcher::duration device_matched_delay = pqrs::dispatcher::duration(0)) {
@@ -74,13 +75,13 @@ public:
       return nullptr;
     }
     return std::unique_ptr<iokit_hid_manager>(new iokit_hid_manager(
-        std::move(weak_dispatcher), run_loop_thread, std::move(*snapshots),
+        std::move(weak_dispatcher), std::move(*snapshots),
         std::move(callbacks), device_matched_delay));
   }
 
   // Destruction waits for an invocation already in progress on another thread.
   // Destruction from one of this manager's handlers aborts.
-  // Native cleanup is scheduled asynchronously on the supplied run loop.
+  // Native cleanup completes on the shared service-monitor run loop.
   ~iokit_hid_manager() override;
 
   // Returns whether the start request was accepted by the dispatcher, not
@@ -134,7 +135,6 @@ private:
   friend struct iokit_hid_manager_test_access;
 
   iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-                    pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
                     std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries,
                     handlers callbacks,
                     pqrs::dispatcher::duration device_matched_delay);
@@ -404,8 +404,8 @@ private:
 
     // When the manager is destroyed:
     // 1. Its destructor detaches retry tasks from the dispatcher.
-    // 2. Members are destroyed in reverse order. The monitor stops delivery;
-    //    native cleanup is scheduled on the run loop.
+    // 2. Members are destroyed in reverse order. The monitor stops delivery
+    //    and waits for native cleanup on the shared run loop.
     // 3. The connection disconnects and waits for any selected callback.
     //    Manager destruction from its own handler is rejected before this step.
     signal_slot::scoped_connection subscription;
@@ -437,7 +437,6 @@ private:
       std::vector<pqrs::not_null_shared_ptr_t<service_subscription>> new_services;
       for (size_t index = 0; index < matching_dictionaries_.size(); ++index) {
         auto created = iokit_service_monitor::make(weak_dispatcher_,
-                                                   run_loop_thread_,
                                                    *matching_dictionaries_[index]);
         if (!created) {
           enqueue_to_dispatcher(
@@ -445,7 +444,9 @@ private:
                 start();
               },
               when_now() + std::chrono::seconds(1));
-          callback_state_->notify_error("Failed to create IOKit service monitor", kIOReturnNoMemory);
+          // make can fail if the shared run loop or dispatcher is unavailable,
+          // or if the matching dictionary cannot be copied.
+          callback_state_->notify_error("Failed to create IOKit service monitor", kIOReturnError);
           return;
         }
         // A callback retains this state while it runs. Manager destruction
@@ -478,7 +479,6 @@ private:
     }
   }
 
-  pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread_;
   std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries_;
   std::vector<pqrs::not_null_shared_ptr_t<service_subscription>> service_monitors_;
   const pqrs::not_null_shared_ptr_t<notification_state> notifications_;
@@ -486,12 +486,10 @@ private:
 };
 
 inline iokit_hid_manager::iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-                                            pqrs::not_null_shared_ptr_t<cf::run_loop_thread> run_loop_thread,
                                             std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries,
                                             handlers callbacks,
                                             pqrs::dispatcher::duration device_matched_delay)
     : dispatcher_client(weak_dispatcher),
-      run_loop_thread_(run_loop_thread),
       matching_dictionaries_(std::move(matching_dictionaries)),
       notifications_(std::make_shared<notification_state>(std::move(callbacks))),
       callback_state_(std::make_shared<callback_state>(weak_dispatcher, notifications_, device_matched_delay)) {

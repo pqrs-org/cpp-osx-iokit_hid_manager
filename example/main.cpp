@@ -22,8 +22,8 @@ int main() {
   auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source,
                                                                    pqrs::osx::autorelease_pool::execute_with_autorelease_pool);
-  auto run_loop_thread = std::make_shared<pqrs::cf::run_loop_thread>(pqrs::cf::run_loop_thread::failure_policy::abort,
-                                                                     pqrs::osx::autorelease_pool::execute_with_autorelease_pool);
+  pqrs::osx::iokit_service_monitor::initialize_shared_run_loop_thread(
+      pqrs::cf::run_loop_thread::failure_policy::abort);
 
   std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>> matching_dictionaries{
       pqrs::osx::iokit_hid_manager::make_matching_dictionary(
@@ -67,14 +67,13 @@ int main() {
   };
 
   auto hid_manager = pqrs::osx::iokit_hid_manager::make(dispatcher,
-                                                        run_loop_thread,
                                                         matching_dictionaries,
                                                         std::move(callbacks),
                                                         std::chrono::milliseconds(1000));
 
   if (!hid_manager) {
     std::cerr << "Failed to create the HID manager." << std::endl;
-    run_loop_thread->terminate();
+    pqrs::osx::iokit_service_monitor::terminate_shared_run_loop_thread();
     dispatcher->terminate();
     return EXIT_FAILURE;
   }
@@ -82,7 +81,7 @@ int main() {
   if (!hid_manager->async_start()) {
     std::cerr << "Failed to submit the HID manager start request." << std::endl;
     hid_manager = nullptr;
-    run_loop_thread->terminate();
+    pqrs::osx::iokit_service_monitor::terminate_shared_run_loop_thread();
     dispatcher->terminate();
     return EXIT_FAILURE;
   }
@@ -101,8 +100,7 @@ int main() {
 
   hid_manager = nullptr;
 
-  run_loop_thread->terminate();
-  run_loop_thread = nullptr;
+  pqrs::osx::iokit_service_monitor::terminate_shared_run_loop_thread();
 
   dispatcher->terminate();
   dispatcher = nullptr;

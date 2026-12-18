@@ -17,6 +17,7 @@ cpp-osx-iokit_hid_manager depends the following classes.
 ## Install
 
 Copy `include/pqrs` and `vendor/vendor/include` directories into your include directory.
+Compile and link `vendor/vendor/src/pqrs/osx/autorelease_pool/PQRSOSXAutoreleasePoolImpl.m` without ARC.
 
 ## Refreshing vendored dependencies
 
