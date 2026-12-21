@@ -31,7 +31,7 @@ namespace pqrs::osx {
 // Thread flow (the caller can itself be the dispatcher, outside a handler):
 //
 // Caller                 | Dispatcher                 | CF run loop
-// async_start() ->       | create monitors ->         | register IOKit
+// make() ->              | create monitors ->         | register IOKit
 //                        | <- update; call handlers   | post IOKit event
 // ~manager() ->          | disconnect monitors ->     | dispose IOKit
 //                        | wait for cleanup           |
@@ -62,8 +62,12 @@ public:
   // failures may still throw. Handlers run on the dispatcher; destroying the
   // manager from a handler aborts. Handler exceptions propagate to the
   // dispatcher's execution wrapper after the current notification. Initialize
-  // iokit_service_monitor's shared run loop before starting the manager, and
-  // terminate it after destroying all managers.
+  // iokit_service_monitor's shared run loop before make(), and terminate it
+  // after destroying all managers. Monitoring starts automatically. Handlers
+  // can run before make() returns when called outside the dispatcher thread.
+  // Monitor creation failures are retried here; native setup failures are
+  // retried by iokit_service_monitor. Return nullptr if the dispatcher does
+  // not accept the start request; success does not guarantee native setup.
   [[nodiscard]] static std::unique_ptr<iokit_hid_manager> make(
       std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
       const std::vector<cf::cf_ptr<CFDictionaryRef>>& matching_dictionaries,
@@ -73,24 +77,21 @@ public:
     if (!snapshots) {
       return nullptr;
     }
-    return std::unique_ptr<iokit_hid_manager>(new iokit_hid_manager(
+    auto manager = std::unique_ptr<iokit_hid_manager>(new iokit_hid_manager(
         std::move(weak_dispatcher), std::move(*snapshots),
         std::move(callbacks), device_matched_delay));
+    if (!manager->enqueue_to_dispatcher([ptr = manager.get()] {
+          ptr->start();
+        })) {
+      return nullptr;
+    }
+    return manager;
   }
 
   // Destruction waits for an invocation already in progress on another thread.
   // Destruction from one of this manager's handlers aborts.
   // Native cleanup completes on the shared service-monitor run loop.
   ~iokit_hid_manager() override;
-
-  // Returns whether the start request was accepted by the dispatcher, not
-  // whether IOKit monitoring started. Monitor creation failures are retried
-  // here; native setup failures are retried by the service monitor.
-  [[nodiscard]] bool async_start() {
-    return enqueue_to_dispatcher([this] {
-      start();
-    });
-  }
 
   void async_set_device_matched_delay(pqrs::dispatcher::duration value);
 
@@ -267,7 +268,7 @@ private:
     dispatcher::dispatcher_client_constructor_exception_guard guard_{*this};
 
     callback_state(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-                   std::shared_ptr<notification_state> notifications,
+                   pqrs::not_null_shared_ptr_t<notification_state> notifications,
                    dispatcher::duration device_matched_delay)
         : dispatcher_client(std::move(weak_dispatcher)),
           notifications_(std::move(notifications)),
@@ -376,7 +377,7 @@ private:
       }
     }
 
-    const std::shared_ptr<notification_state> notifications_;
+    const pqrs::not_null_shared_ptr_t<notification_state> notifications_;
     dispatcher::duration device_matched_delay_;
     std::unordered_map<iokit_registry_entry_id::value_t, pqrs::not_null_shared_ptr_t<device_state>> devices_;
   };
@@ -388,7 +389,7 @@ private:
       for (size_t index = 0; index < matching_dictionaries_.size(); ++index) {
         // The dispatcher is occupied by start(), so automatic monitor startup
         // cannot deliver a callback before new_services is installed.
-        auto weak_state = std::weak_ptr(callback_state_);
+        auto weak_state = pqrs::make_weak(callback_state_);
         auto created = iokit_service_monitor::make(weak_dispatcher_,
                                                    *matching_dictionaries_[index],
                                                    {
@@ -428,7 +429,7 @@ private:
   std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries_;
   std::vector<std::unique_ptr<iokit_service_monitor>> service_monitors_;
   const pqrs::not_null_shared_ptr_t<notification_state> notifications_;
-  const std::shared_ptr<callback_state> callback_state_;
+  const pqrs::not_null_shared_ptr_t<callback_state> callback_state_;
 };
 
 inline iokit_hid_manager::iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
@@ -450,7 +451,7 @@ inline iokit_hid_manager::~iokit_hid_manager() {
 }
 
 inline void iokit_hid_manager::async_set_device_matched_delay(pqrs::dispatcher::duration value) {
-  enqueue_to_dispatcher([weak = std::weak_ptr(callback_state_), value] {
+  enqueue_to_dispatcher([weak = pqrs::make_weak(callback_state_), value] {
     if (auto state = weak.lock()) {
       state->device_matched_delay_ = value;
     }

@@ -187,14 +187,13 @@ int main() {
     number_creation_failure_after = -1;
   };
 
-  "async_start reports a rejected dispatcher request"_test = [] {
+  "make rejects a stopped dispatcher"_test = [] {
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
         std::make_shared<pqrs::dispatcher::hardware_time_source>());
     dispatcher->terminate();
     {
       auto manager = pqrs::osx::iokit_hid_manager::make(dispatcher, {}, {});
-      expect(static_cast<bool>(manager));
-      expect(!manager->async_start());
+      expect(!manager);
     }
   };
 
@@ -221,8 +220,6 @@ int main() {
       const auto snapshot = iokit_hid_manager_test_access::matching_dictionary(*manager);
       expect(!CFDictionaryContainsKey(snapshot, CFSTR("invalid value")));
       expect(!iokit_hid_manager::make(dispatcher, {matching}, {}));
-
-      expect(manager->async_start());
     }
 
     dispatcher->terminate();
@@ -451,13 +448,11 @@ int main() {
         done->wait_notice();
       };
 
-      expect(manager->async_start());
       run_at(pqrs::dispatcher::time_point(1s), [&] {
         iokit_hid_manager_test_access::schedule_matched(*manager, id);
       });
       manager.reset();
       manager = make_manager();
-      expect(manager->async_start());
       run_at(pqrs::dispatcher::time_point(3s), [&] {
         iokit_hid_manager_test_access::schedule_matched(*manager, id);
       });
@@ -493,7 +488,6 @@ int main() {
                                                                                                 }
                                                                                               },
                                                                                           });
-      expect(manager->async_start());
       const auto retry_status = retry.wait_for(5s);
       port_retry_observed.store(nullptr);
 
@@ -523,7 +517,6 @@ int main() {
                                                               failed->notify();
                                                             },
                                                         });
-      expect(manager->async_start());
       failed->wait_notice();
 
       // Wait until the failed start has been reported before destruction.
@@ -647,8 +640,6 @@ int main() {
                                                                 .device_matched = [](auto, const auto&) {},
                                                                 .device_terminated = [](auto) {},
                                                             });
-
-      expect(hid_manager->async_start());
 
       // wait until iokit_hid_manager is started.
       {

@@ -78,14 +78,6 @@ int main() {
     return EXIT_FAILURE;
   }
 
-  if (!hid_manager->async_start()) {
-    std::cerr << "Failed to submit the HID manager start request." << std::endl;
-    hid_manager = nullptr;
-    pqrs::osx::iokit_service_monitor::terminate_shared_run_loop_thread();
-    dispatcher->terminate();
-    return EXIT_FAILURE;
-  }
-
   // hid_manager->async_set_device_matched_delay(std::chrono::milliseconds(5000));
 
   // ============================================================
