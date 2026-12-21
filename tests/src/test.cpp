@@ -506,7 +506,7 @@ int main() {
   };
 
   "destroying cancels a pending monitor start retry"_test = [] {
-    auto run_loop_thread = pqrs::osx::detail::iokit_service_monitor_shared_run_loop_thread::instance().get();
+    auto run_loop_thread = pqrs::osx::detail::iokit_service_monitor_shared_run_loop_thread::instance().acquire().thread();
     using namespace std::chrono_literals;
     auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
@@ -526,8 +526,7 @@ int main() {
       expect(manager->async_start());
       failed->wait_notice();
 
-      // Wait until the run loop posted the failed start result and the
-      // dispatcher had a chance to schedule its retry.
+      // Wait until the failed start has been reported before destruction.
       auto loop_barrier = pqrs::make_thread_wait();
       run_loop_thread->enqueue(^{ loop_barrier->notify(); });
       loop_barrier->wait_notice();

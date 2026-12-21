@@ -20,7 +20,6 @@
 #include <pqrs/gsl.hpp>
 #include <pqrs/hid.hpp>
 #include <pqrs/osx/iokit_service_monitor.hpp>
-#include <pqrs/signal_slot/scoped_connection.hpp>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,7 +31,7 @@ namespace pqrs::osx {
 // Thread flow (the caller can itself be the dispatcher, outside a handler):
 //
 // Caller                 | Dispatcher                 | CF run loop
-// async_start() ->       | create/start monitors ->   | register IOKit
+// async_start() ->       | create monitors ->         | register IOKit
 //                        | <- update; call handlers   | post IOKit event
 // ~manager() ->          | disconnect monitors ->     | dispose IOKit
 //                        | wait for cleanup           |
@@ -85,8 +84,8 @@ public:
   ~iokit_hid_manager() override;
 
   // Returns whether the start request was accepted by the dispatcher, not
-  // whether IOKit monitoring started. A failed monitor start retries until
-  // it succeeds or the manager is destroyed.
+  // whether IOKit monitoring started. Monitor creation failures are retried
+  // here; native setup failures are retried by the service monitor.
   [[nodiscard]] bool async_start() {
     return enqueue_to_dispatcher([this] {
       start();
@@ -382,62 +381,33 @@ private:
     std::unordered_map<iokit_registry_entry_id::value_t, pqrs::not_null_shared_ptr_t<device_state>> devices_;
   };
 
-  struct service_subscription final : private dispatcher::dispatcher_client,
-                                      std::enable_shared_from_this<service_subscription> {
-    service_subscription(const std::weak_ptr<dispatcher::dispatcher>& weak_dispatcher,
-                         std::unique_ptr<iokit_service_monitor> monitor,
-                         signal_slot::scoped_connection subscription)
-        : dispatcher_client(weak_dispatcher),
-          subscription(std::move(subscription)),
-          monitor(std::move(monitor)) {
-    }
-
-    ~service_subscription() override {
-      detach_from_dispatcher();
-    }
-
-    void start() {
-      if (!std::exchange(start_requested_, true)) {
-        start_monitor();
-      }
-    }
-
-    // When the manager is destroyed:
-    // 1. Its destructor detaches retry tasks from the dispatcher.
-    // 2. Members are destroyed in reverse order. The monitor stops delivery
-    //    and waits for native cleanup on the shared run loop.
-    // 3. The connection disconnects and waits for any selected callback.
-    //    Manager destruction from its own handler is rejected before this step.
-    signal_slot::scoped_connection subscription;
-    std::unique_ptr<iokit_service_monitor> monitor;
-
-  private:
-    void start_monitor() {
-      monitor->async_start([weak = weak_from_this()](auto result) {
-        if (result.status == iokit_service_monitor::start_status::failed) {
-          if (auto self = weak.lock()) {
-            self->enqueue_to_dispatcher(
-                [weak] {
-                  if (auto self = weak.lock()) {
-                    self->start_monitor();
-                  }
-                },
-                self->when_now() + std::chrono::seconds(1));
-          }
-        }
-      });
-    }
-
-    bool start_requested_{false};
-  };
-
   // This method is executed in the dispatcher thread.
   void start() {
     if (service_monitors_.empty()) {
-      std::vector<pqrs::not_null_shared_ptr_t<service_subscription>> new_services;
+      std::vector<std::unique_ptr<iokit_service_monitor>> new_services;
       for (size_t index = 0; index < matching_dictionaries_.size(); ++index) {
+        // The dispatcher is occupied by start(), so automatic monitor startup
+        // cannot deliver a callback before new_services is installed.
+        auto weak_state = std::weak_ptr(callback_state_);
         auto created = iokit_service_monitor::make(weak_dispatcher_,
-                                                   *matching_dictionaries_[index]);
+                                                   *matching_dictionaries_[index],
+                                                   {
+                                                       .service_matched = [weak_state, index](auto id, const auto& service) {
+                                                         if (auto state = weak_state.lock()) {
+                                                           state->service_matched(index, id, service);
+                                                         }
+                                                       },
+                                                       .service_terminated = [weak_state, index](auto id) {
+                                                         if (auto state = weak_state.lock()) {
+                                                           state->service_terminated(index, id);
+                                                         }
+                                                       },
+                                                       .error_occurred = [weak_state](const auto& message, auto result) {
+                                                         if (auto state = weak_state.lock()) {
+                                                           state->notify_error(message, result);
+                                                         }
+                                                       },
+                                                   });
         if (!created) {
           enqueue_to_dispatcher(
               [this] {
@@ -449,38 +419,14 @@ private:
           callback_state_->notify_error("Failed to create IOKit service monitor", kIOReturnError);
           return;
         }
-        // A callback retains this state while it runs. Manager destruction
-        // from a user handler is rejected before the connection is released.
-        auto weak_state = std::weak_ptr(callback_state_);
-        auto subscription = created->connect({
-            .service_matched = [weak_state, index](auto id, const auto& service) {
-              if (auto state = weak_state.lock()) {
-                state->service_matched(index, id, service);
-              }
-            },
-            .service_terminated = [weak_state, index](auto id) {
-              if (auto state = weak_state.lock()) {
-                state->service_terminated(index, id);
-              }
-            },
-            .error_occurred = [weak_state](const auto& message, auto result) {
-              if (auto state = weak_state.lock()) {
-                state->notify_error(message, result);
-              }
-            },
-        });
-        new_services.emplace_back(std::make_shared<service_subscription>(weak_dispatcher_, std::move(created), std::move(subscription)));
+        new_services.push_back(std::move(created));
       }
       service_monitors_ = std::move(new_services);
-    }
-
-    for (const auto& service : service_monitors_) {
-      service->start();
     }
   }
 
   std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries_;
-  std::vector<pqrs::not_null_shared_ptr_t<service_subscription>> service_monitors_;
+  std::vector<std::unique_ptr<iokit_service_monitor>> service_monitors_;
   const pqrs::not_null_shared_ptr_t<notification_state> notifications_;
   const std::shared_ptr<callback_state> callback_state_;
 };
