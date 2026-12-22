@@ -10,7 +10,9 @@
 
 #include <IOKit/hid/IOHIDDevice.h>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -20,6 +22,7 @@
 #include <pqrs/gsl.hpp>
 #include <pqrs/hid.hpp>
 #include <pqrs/osx/iokit_service_monitor.hpp>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>

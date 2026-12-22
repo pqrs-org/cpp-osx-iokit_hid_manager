@@ -139,6 +139,10 @@ struct iokit_hid_manager_test_access final {
     return *manager.matching_dictionaries_.front();
   }
 
+  static size_t service_monitor_count(const iokit_hid_manager& manager) {
+    return manager.service_monitors_.size();
+  }
+
   static void notify_error(iokit_hid_manager& manager, const std::string& message, kern_return result) {
     auto state = manager.callback_state_;
     state->notify_error(message, result);
@@ -474,6 +478,53 @@ int main() {
       object_id.detach();
     }
 
+    dispatcher->terminate();
+  };
+
+  "a monitor creation failure retries after make"_test = [] {
+    using namespace std::chrono_literals;
+    using namespace pqrs::osx;
+    auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto matching = pqrs::cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(IOServiceMatching("pqrs_iokit_hid_manager_test")));
+    std::promise<void> failed;
+    auto failure = failed.get_future();
+    std::unique_ptr<iokit_hid_manager> manager;
+    test_dispatcher_client object_id(dispatcher);
+    object_id.detach([&] {
+      iokit_hid_manager::handlers callbacks{
+          .error_occurred = [&](const auto& message, auto) {
+            if (message == "Failed to create IOKit service monitor") {
+              failed.set_value();
+            }
+          },
+      };
+      manager = iokit_hid_manager::make(dispatcher, {matching}, std::move(callbacks));
+      // The manager snapshots the dictionary in make(). Fail the copy made
+      // by the service monitor on the dispatcher's next task instead.
+      property_list_copy_failure_after = 0;
+    });
+
+    expect(static_cast<bool>(manager));
+    if (!expect(failure.wait_for(5s) == std::future_status::ready)) {
+      std::abort();
+    }
+
+    object_id.reattach();
+    auto checked = pqrs::make_thread_wait();
+    size_t monitor_count = 0;
+    object_id.enqueue([&] {
+      monitor_count = iokit_hid_manager_test_access::service_monitor_count(*manager);
+      checked->notify();
+    },
+                      pqrs::dispatcher::time_point(2s));
+    time_source->set_now(pqrs::dispatcher::time_point(2s));
+    dispatcher->invoke();
+    checked->wait_notice();
+    expect(eq(monitor_count, size_t{1}));
+
+    manager.reset();
+    object_id.detach();
     dispatcher->terminate();
   };
 
