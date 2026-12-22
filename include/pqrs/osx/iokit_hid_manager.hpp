@@ -280,11 +280,6 @@ private:
       detach_from_dispatcher();
     }
 
-    void close() {
-      notifications_->close();
-      detach_from_dispatcher();
-    }
-
     void deliver_notification(const notification& event) {
       notifications_->deliver(event);
     }
@@ -389,7 +384,7 @@ private:
       for (size_t index = 0; index < matching_dictionaries_.size(); ++index) {
         // The dispatcher is occupied by start(), so automatic monitor startup
         // cannot deliver a callback before new_services is installed.
-        auto weak_state = pqrs::make_weak(callback_state_);
+        auto weak_state = std::weak_ptr(callback_state_);
         auto created = iokit_service_monitor::make(weak_dispatcher_,
                                                    *matching_dictionaries_[index],
                                                    {
@@ -429,7 +424,7 @@ private:
   std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries_;
   std::vector<std::unique_ptr<iokit_service_monitor>> service_monitors_;
   const pqrs::not_null_shared_ptr_t<notification_state> notifications_;
-  const pqrs::not_null_shared_ptr_t<callback_state> callback_state_;
+  std::shared_ptr<callback_state> callback_state_;
 };
 
 inline iokit_hid_manager::iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
@@ -444,14 +439,17 @@ inline iokit_hid_manager::iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher
 }
 
 inline iokit_hid_manager::~iokit_hid_manager() {
-  callback_state_->close();
+  notifications_->close();
   detach_from_dispatcher([this] {
     service_monitors_.clear();
+    // No service monitor can lock callback_state_ after this point. Its
+    // destructor detaches its own delayed work before returning.
+    callback_state_.reset();
   });
 }
 
 inline void iokit_hid_manager::async_set_device_matched_delay(pqrs::dispatcher::duration value) {
-  enqueue_to_dispatcher([weak = pqrs::make_weak(callback_state_), value] {
+  enqueue_to_dispatcher([weak = std::weak_ptr(callback_state_), value] {
     if (auto state = weak.lock()) {
       state->device_matched_delay_ = value;
     }

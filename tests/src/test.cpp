@@ -145,10 +145,16 @@ struct iokit_hid_manager_test_access final {
   }
 
   static std::function<void()> retained_error_notification(iokit_hid_manager& manager) {
-    auto state = manager.callback_state_;
-    return [state] {
-      state->notify_error("late error", kIOReturnError);
+    auto weak_state = std::weak_ptr(manager.callback_state_);
+    return [weak_state] {
+      if (auto state = weak_state.lock()) {
+        state->notify_error("late error", kIOReturnError);
+      }
     };
+  }
+
+  static std::weak_ptr<iokit_hid_manager::callback_state> weak_callback_state(const iokit_hid_manager& manager) {
+    return manager.callback_state_;
   }
 
   static bool match_recorded(const iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
@@ -359,6 +365,7 @@ int main() {
                                                },
                                            });
     auto late_notification = iokit_hid_manager_test_access::retained_error_notification(*manager);
+    auto weak_state = iokit_hid_manager_test_access::weak_callback_state(*manager);
     test_dispatcher_client object_id(dispatcher);
     object_id.enqueue([&] {
       iokit_hid_manager_test_access::notify_error(*manager, "test error", kIOReturnError);
@@ -378,6 +385,7 @@ int main() {
     }
     destroyer.join();
     expect(!returned_while_handler_runs);
+    expect(weak_state.expired());
 
     object_id.detach([&] {
       late_notification();
