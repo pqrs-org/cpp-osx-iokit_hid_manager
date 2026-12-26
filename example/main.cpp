@@ -66,10 +66,12 @@ int main() {
       },
   };
 
-  auto hid_manager = pqrs::osx::iokit_hid_manager::make(dispatcher,
-                                                        matching_dictionaries,
-                                                        std::move(callbacks),
-                                                        std::chrono::milliseconds(1000));
+  auto hid_manager = pqrs::osx::iokit_hid_manager::make({
+      .dispatcher = dispatcher,
+      .matching_dictionaries = matching_dictionaries,
+      .handlers = std::move(callbacks),
+      .device_matched_delay = std::chrono::milliseconds(1000),
+  });
 
   if (!hid_manager) {
     std::cerr << "Failed to create the HID manager." << std::endl;

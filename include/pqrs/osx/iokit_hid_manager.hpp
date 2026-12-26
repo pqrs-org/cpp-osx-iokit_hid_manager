@@ -57,6 +57,13 @@ public:
     std::function<void(const std::string&, kern_return)> error_occurred{};
   };
 
+  struct make_parameters final {
+    std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher;
+    std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries;
+    iokit_hid_manager::handlers handlers{};
+    pqrs::dispatcher::duration device_matched_delay{0};
+  };
+
   iokit_hid_manager(const iokit_hid_manager&) = delete;
 
   // Snapshot matching dictionaries and own the handlers for this manager's
@@ -71,18 +78,14 @@ public:
   // Monitor creation failures are retried here; native setup failures are
   // retried by iokit_service_monitor. Return nullptr if the dispatcher does
   // not accept the start request; success does not guarantee native setup.
-  [[nodiscard]] static std::unique_ptr<iokit_hid_manager> make(
-      std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-      const std::vector<cf::cf_ptr<CFDictionaryRef>>& matching_dictionaries,
-      handlers callbacks,
-      pqrs::dispatcher::duration device_matched_delay = pqrs::dispatcher::duration(0)) {
-    auto snapshots = snapshot_matching_dictionaries(matching_dictionaries);
+  [[nodiscard]] static std::unique_ptr<iokit_hid_manager> make(make_parameters parameters) {
+    auto snapshots = snapshot_matching_dictionaries(parameters.matching_dictionaries);
     if (!snapshots) {
       return nullptr;
     }
     auto manager = std::unique_ptr<iokit_hid_manager>(new iokit_hid_manager(
-        std::move(weak_dispatcher), std::move(*snapshots),
-        std::move(callbacks), device_matched_delay));
+        std::move(parameters.dispatcher), std::move(*snapshots),
+        std::move(parameters.handlers), parameters.device_matched_delay));
     if (!manager->enqueue_to_dispatcher([ptr = manager.get()] {
           ptr->start();
         })) {
@@ -388,25 +391,27 @@ private:
         // The dispatcher is occupied by start(), so automatic monitor startup
         // cannot deliver a callback before new_services is installed.
         auto weak_state = std::weak_ptr(callback_state_);
-        auto created = iokit_service_monitor::make(weak_dispatcher_,
-                                                   *matching_dictionaries_[index],
-                                                   {
-                                                       .service_matched = [weak_state, index](auto id, const auto& service) {
-                                                         if (auto state = weak_state.lock()) {
-                                                           state->service_matched(index, id, service);
-                                                         }
-                                                       },
-                                                       .service_terminated = [weak_state, index](auto id) {
-                                                         if (auto state = weak_state.lock()) {
-                                                           state->service_terminated(index, id);
-                                                         }
-                                                       },
-                                                       .error_occurred = [weak_state](const auto& message, auto result) {
-                                                         if (auto state = weak_state.lock()) {
-                                                           state->notify_error(message, result);
-                                                         }
-                                                       },
-                                                   });
+        auto created = iokit_service_monitor::make({
+            .dispatcher = weak_dispatcher_,
+            .matching_dictionary = *matching_dictionaries_[index],
+            .handlers = {
+                .service_matched = [weak_state, index](auto id, const auto& service) {
+                  if (auto state = weak_state.lock()) {
+                    state->service_matched(index, id, service);
+                  }
+                },
+                .service_terminated = [weak_state, index](auto id) {
+                  if (auto state = weak_state.lock()) {
+                    state->service_terminated(index, id);
+                  }
+                },
+                .error_occurred = [weak_state](const auto& message, auto result) {
+                  if (auto state = weak_state.lock()) {
+                    state->notify_error(message, result);
+                  }
+                },
+            },
+        });
         if (!created) {
           enqueue_to_dispatcher(
               [this] {
