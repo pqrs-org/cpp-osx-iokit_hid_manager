@@ -119,10 +119,10 @@ struct iokit_hid_manager_test_access final {
     }
   }
 
-  static void schedule_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
+  static void enqueue_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id) {
     auto state = manager.callback_state_;
     auto [it, inserted] = state->devices_.emplace(id, std::make_shared<iokit_hid_manager::device_state>());
-    state->schedule_device_matched(id, it->second);
+    state->enqueue_device_matched(id, it->second);
   }
 
   static void service_matched(iokit_hid_manager& manager, iokit_registry_entry_id::value_t id, size_t monitor_index = 0) {
@@ -288,7 +288,6 @@ int main() {
                 ++terminations;
               },
           },
-          .device_matched_delay = 1s,
       });
       using test_access = iokit_hid_manager_test_access;
 
@@ -474,60 +473,42 @@ int main() {
     dispatcher->terminate();
   };
 
-  "a delayed match from a destroyed manager is discarded"_test = [] {
+  "a queued match from a destroyed manager is discarded"_test = [] {
     using namespace pqrs::osx;
     using namespace std::chrono_literals;
     auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-    {
-      std::vector<pqrs::dispatcher::time_point> match_times;
-      auto make_manager = [&] {
-        return iokit_hid_manager::make({
-            .dispatcher = dispatcher,
-            .matching_dictionaries = std::vector<pqrs::cf::cf_ptr<CFDictionaryRef>>{},
-            .handlers = iokit_hid_manager::handlers{
-                .device_matched = [&](auto, const auto&) {
-                  match_times.push_back(time_source->now());
-                },
-            },
-            .device_matched_delay = 10s,
-        });
-      };
-      auto manager = make_manager();
-      const auto id = iokit_registry_entry_id::value_t(1);
-      test_dispatcher_client object_id(dispatcher);
-
-      // The barrier runs after all tasks already queued for this time.
-      auto run_at = [&](pqrs::dispatcher::time_point when, auto function) {
-        auto done = pqrs::make_thread_wait();
-        object_id.enqueue([&, done] {
-          function();
-          done->notify();
-        },
-                          when);
-        time_source->set_now(when);
-        dispatcher->invoke();
-        done->wait_notice();
-      };
-
-      run_at(pqrs::dispatcher::time_point(1s), [&] {
-        iokit_hid_manager_test_access::schedule_matched(*manager, id);
+    std::vector<iokit_registry_entry_id::value_t> matches;
+    auto make_manager = [&] {
+      return iokit_hid_manager::make({
+          .dispatcher = dispatcher,
+          .handlers = {.device_matched = [&](auto id, const auto&) {
+            matches.push_back(id);
+          }},
       });
+    };
+    auto manager = make_manager();
+    const auto old_id = iokit_registry_entry_id::value_t(1);
+    const auto new_id = iokit_registry_entry_id::value_t(2);
+    test_dispatcher_client object_id(dispatcher);
+    object_id.detach([&] {
+      iokit_hid_manager_test_access::enqueue_matched(*manager, old_id);
       manager.reset();
       manager = make_manager();
-      run_at(pqrs::dispatcher::time_point(3s), [&] {
-        iokit_hid_manager_test_access::schedule_matched(*manager, id);
-      });
-
-      run_at(pqrs::dispatcher::time_point(11s), [] {});
-      expect(match_times.empty());
-      const auto new_match_time = pqrs::dispatcher::time_point(13s);
-      run_at(new_match_time, [] {});
-      expect(match_times == std::vector{new_match_time});
-
-      object_id.detach();
-    }
-
+      iokit_hid_manager_test_access::enqueue_matched(*manager, new_id);
+    });
+    object_id.reattach();
+    auto done = pqrs::make_thread_wait();
+    object_id.enqueue([done] {
+      done->notify();
+    },
+                      pqrs::dispatcher::time_point(1ms));
+    time_source->set_now(pqrs::dispatcher::time_point(1ms));
+    dispatcher->invoke();
+    done->wait_notice();
+    expect(matches == std::vector{new_id});
+    manager.reset();
+    object_id.detach();
     dispatcher->terminate();
   };
 
@@ -698,7 +679,6 @@ int main() {
                 }
               },
           },
-          .device_matched_delay = 100ms,
       });
       test_dispatcher_client object_id(dispatcher);
       auto run_at = [&](auto when, auto function) {
@@ -722,8 +702,6 @@ int main() {
 
       run_at(time_point(2s), [] {});
       expect(eq(device_attempts, 2u));
-      expect(eq(matches, size_t{0}));
-      run_at(time_point(2100ms), [] {});
       expect(eq(matches, size_t{1}));
       expect(eq(errors, size_t{1}));
 

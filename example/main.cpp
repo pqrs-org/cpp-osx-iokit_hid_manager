@@ -70,7 +70,6 @@ int main() {
       .dispatcher = dispatcher,
       .matching_dictionaries = matching_dictionaries,
       .handlers = std::move(callbacks),
-      .device_matched_delay = std::chrono::milliseconds(1000),
   });
 
   if (!hid_manager) {
@@ -79,8 +78,6 @@ int main() {
     dispatcher->terminate();
     return EXIT_FAILURE;
   }
-
-  // hid_manager->async_set_device_matched_delay(std::chrono::milliseconds(5000));
 
   // ============================================================
 
