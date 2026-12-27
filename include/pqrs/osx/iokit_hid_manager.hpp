@@ -14,15 +14,16 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <pqrs/cf/number.hpp>
 #include <pqrs/gsl.hpp>
 #include <pqrs/hid.hpp>
 #include <pqrs/osx/iokit_service_monitor.hpp>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -56,6 +57,24 @@ public:
     std::function<void(const std::string&, kern_return)> error_occurred{};
   };
 
+  enum class make_error {
+    invalid_matching_dictionary,
+    matching_dictionary_copy_failed,
+    dispatcher_unavailable,
+  };
+
+  [[nodiscard]] static std::string_view make_error_message(make_error error) noexcept {
+    switch (error) {
+      case make_error::invalid_matching_dictionary:
+        return "Invalid IOKit matching dictionary";
+      case make_error::matching_dictionary_copy_failed:
+        return "Failed to copy IOKit matching dictionary";
+      case make_error::dispatcher_unavailable:
+        return "Dispatcher is unavailable";
+    }
+    return "Unknown IOKit factory error";
+  }
+
   struct make_parameters final {
     std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher;
     std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries;
@@ -65,8 +84,8 @@ public:
   iokit_hid_manager(const iokit_hid_manager&) = delete;
 
   // Snapshot matching dictionaries and own the handlers for this manager's
-  // lifetime. Null dictionaries are ignored. Return nullptr if a non-null
-  // dictionary is invalid or cannot be copied. Standard C++ allocation
+  // lifetime. Null dictionaries are ignored. Return an unexpected make_error
+  // if a non-null dictionary is invalid or cannot be copied. Standard C++ allocation
   // failures may still throw. Handlers run on the dispatcher; destroying the
   // manager from a handler aborts. Handler exceptions propagate to the
   // dispatcher's execution wrapper after the current notification. Initialize
@@ -74,22 +93,27 @@ public:
   // after destroying all managers. Monitoring starts automatically. Handlers
   // can run before make() returns when called outside the dispatcher thread.
   // Monitor creation failures are retried here; native setup failures are
-  // retried by iokit_service_monitor. Return nullptr if the dispatcher does
-  // not accept the start request; success does not guarantee native setup.
+  // retried by iokit_service_monitor. Return an unexpected make_error if the
+  // dispatcher is unavailable or rejects startup. Success does not guarantee
+  // native setup.
   // Matches are queued as soon as IOHIDDeviceCreate succeeds. The caller
   // controls when to open a detected device.
-  [[nodiscard]] static std::unique_ptr<iokit_hid_manager> make(make_parameters parameters) {
+  [[nodiscard]] static std::expected<std::unique_ptr<iokit_hid_manager>, make_error> make(make_parameters parameters) {
+    auto dispatcher = parameters.dispatcher.lock();
+    if (!dispatcher) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
     auto snapshots = snapshot_matching_dictionaries(parameters.matching_dictionaries);
     if (!snapshots) {
-      return nullptr;
+      return std::unexpected(snapshots.error());
     }
     auto manager = std::unique_ptr<iokit_hid_manager>(new iokit_hid_manager(
-        std::move(parameters.dispatcher), std::move(*snapshots),
+        dispatcher, std::move(*snapshots),
         std::move(parameters.handlers)));
     if (!manager->enqueue_to_dispatcher([ptr = manager.get()] {
           ptr->start();
         })) {
-      return nullptr;
+      return std::unexpected(make_error::dispatcher_unavailable);
     }
     return manager;
   }
@@ -142,7 +166,7 @@ private:
                     std::vector<cf::cf_ptr<CFDictionaryRef>> matching_dictionaries,
                     handlers callbacks);
 
-  static std::optional<std::vector<cf::cf_ptr<CFDictionaryRef>>> snapshot_matching_dictionaries(
+  static std::expected<std::vector<cf::cf_ptr<CFDictionaryRef>>, make_error> snapshot_matching_dictionaries(
       const std::vector<cf::cf_ptr<CFDictionaryRef>>& dictionaries) {
     std::vector<cf::cf_ptr<CFDictionaryRef>> snapshots;
     snapshots.reserve(dictionaries.size());
@@ -151,12 +175,12 @@ private:
         continue;
       }
       if (!CFPropertyListIsValid(*dictionary, kCFPropertyListBinaryFormat_v1_0)) {
-        return std::nullopt;
+        return std::unexpected(make_error::invalid_matching_dictionary);
       }
       auto snapshot = cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(
           CFPropertyListCreateDeepCopy(kCFAllocatorDefault, *dictionary, kCFPropertyListImmutable)));
       if (!snapshot) {
-        return std::nullopt;
+        return std::unexpected(make_error::matching_dictionary_copy_failed);
       }
       snapshots.push_back(std::move(snapshot));
     }
@@ -381,10 +405,12 @@ private:
               when_now() + std::chrono::seconds(1));
           // make can fail if the shared run loop or dispatcher is unavailable,
           // or if the matching dictionary cannot be copied.
-          callback_state_->notify_error("Failed to create IOKit service monitor", kIOReturnError);
+          callback_state_->notify_error(std::string("Failed to create IOKit service monitor: ") +
+                                            std::string(iokit_service_monitor::make_error_message(created.error())),
+                                        kIOReturnError);
           return;
         }
-        new_services.push_back(std::move(created));
+        new_services.push_back(std::move(*created));
       }
       service_monitors_ = std::move(new_services);
     }

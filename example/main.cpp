@@ -66,18 +66,21 @@ int main() {
       },
   };
 
-  auto hid_manager = pqrs::osx::iokit_hid_manager::make({
+  auto result = pqrs::osx::iokit_hid_manager::make({
       .dispatcher = dispatcher,
       .matching_dictionaries = matching_dictionaries,
       .handlers = std::move(callbacks),
   });
 
-  if (!hid_manager) {
-    std::cerr << "Failed to create the HID manager." << std::endl;
+  if (!result) {
+    std::cerr << "Failed to create the HID manager: "
+              << pqrs::osx::iokit_hid_manager::make_error_message(result.error()) << std::endl;
     pqrs::osx::iokit_service_monitor::terminate_shared_run_loop_thread();
     dispatcher->terminate();
     return EXIT_FAILURE;
   }
+
+  auto hid_manager = std::move(*result);
 
   // ============================================================
 
