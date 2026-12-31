@@ -722,7 +722,9 @@ int main() {
 
       // Wait until the failed start has been reported before destruction.
       auto loop_barrier = pqrs::make_thread_wait();
-      run_loop_thread->enqueue(^{ loop_barrier->notify(); });
+      run_loop_thread->enqueue(^{
+        loop_barrier->notify();
+      });
       loop_barrier->wait_notice();
       test_dispatcher_client object_id(dispatcher);
       auto dispatcher_barrier = pqrs::make_thread_wait();
@@ -742,7 +744,9 @@ int main() {
                         after_retry);
       checked->wait_notice();
       auto loop_checked = pqrs::make_thread_wait();
-      run_loop_thread->enqueue(^{ loop_checked->notify(); });
+      run_loop_thread->enqueue(^{
+        loop_checked->notify();
+      });
       loop_checked->wait_notice();
       port_retry_observed.store(nullptr);
 
