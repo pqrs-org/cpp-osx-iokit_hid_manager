@@ -52,9 +52,13 @@ private:
 
 public:
   struct handlers final {
-    std::function<void(iokit_registry_entry_id::value_t, cf::cf_ptr<IOHIDDeviceRef>)> device_matched{};
+    std::function<void(iokit_registry_entry_id::value_t,
+                       cf::cf_ptr<IOHIDDeviceRef>)>
+        device_matched{};
     std::function<void(iokit_registry_entry_id::value_t)> device_terminated{};
-    std::function<void(const std::string&, kern_return)> error_occurred{};
+    std::function<void(const std::string&,
+                       kern_return)>
+        error_occurred{};
   };
 
   enum class make_error {
@@ -108,7 +112,8 @@ public:
       return std::unexpected(snapshots.error());
     }
     auto manager = std::unique_ptr<iokit_hid_manager>(new iokit_hid_manager(
-        dispatcher, std::move(*snapshots),
+        dispatcher,
+        std::move(*snapshots),
         std::move(parameters.handlers)));
     if (!manager->enqueue_to_dispatcher([ptr = manager.get()] {
           ptr->start();
@@ -138,8 +143,12 @@ public:
       return nullptr;
     }
 
-    CFDictionarySetValue(mutable_dictionary, CFSTR(kIOHIDDeviceUsagePageKey), *page);
-    CFDictionarySetValue(mutable_dictionary, CFSTR(kIOHIDDeviceUsageKey), *usage);
+    CFDictionarySetValue(mutable_dictionary,
+                         CFSTR(kIOHIDDeviceUsagePageKey),
+                         *page);
+    CFDictionarySetValue(mutable_dictionary,
+                         CFSTR(kIOHIDDeviceUsageKey),
+                         *usage);
     return matching_dictionary;
   }
 
@@ -155,7 +164,9 @@ public:
       return nullptr;
     }
 
-    CFDictionarySetValue(mutable_dictionary, CFSTR(kIOHIDDeviceUsagePageKey), *page);
+    CFDictionarySetValue(mutable_dictionary,
+                         CFSTR(kIOHIDDeviceUsagePageKey),
+                         *page);
     return matching_dictionary;
   }
 
@@ -174,11 +185,14 @@ private:
       if (!dictionary) {
         continue;
       }
-      if (!CFPropertyListIsValid(*dictionary, kCFPropertyListBinaryFormat_v1_0)) {
+      if (!CFPropertyListIsValid(*dictionary,
+                                 kCFPropertyListBinaryFormat_v1_0)) {
         return std::unexpected(make_error::invalid_matching_dictionary);
       }
       auto snapshot = cf::adopt_cf_ptr(static_cast<CFDictionaryRef>(
-          CFPropertyListCreateDeepCopy(kCFAllocatorDefault, *dictionary, kCFPropertyListImmutable)));
+          CFPropertyListCreateDeepCopy(kCFAllocatorDefault,
+                                       *dictionary,
+                                       kCFPropertyListImmutable)));
       if (!snapshot) {
         return std::unexpected(make_error::matching_dictionary_copy_failed);
       }
@@ -281,8 +295,11 @@ private:
       pqrs::not_null_shared_ptr_t<device_state> device = std::make_shared<device_state>();
       device->service = service;
       device->matching_monitors.insert(monitor_index);
-      devices_.emplace(id, device);
-      create_device(id, device, true);
+      devices_.emplace(id,
+                       device);
+      create_device(id,
+                    device,
+                    true);
     }
 
     void service_terminated(size_t monitor_index, iokit_registry_entry_id::value_t id) {
@@ -308,10 +325,12 @@ private:
     void create_device(iokit_registry_entry_id::value_t id,
                        const pqrs::not_null_shared_ptr_t<device_state>& device,
                        bool report_failure) {
-      if (auto created = IOHIDDeviceCreate(kCFAllocatorDefault, *device->service)) {
+      if (auto created = IOHIDDeviceCreate(kCFAllocatorDefault,
+                                           *device->service)) {
         device->device = cf::adopt_cf_ptr(created);
         device->service.reset();
-        enqueue_device_matched(id, device);
+        enqueue_device_matched(id,
+                               device);
         return;
       }
 
@@ -321,7 +340,9 @@ private:
           [weak = weak_from_this(), id, device = pqrs::make_weak(device)] {
             if (auto state = weak.lock()) {
               if (auto retained_device = device.lock()) {
-                state->create_device(id, pqrs::not_null_shared_ptr_t<device_state>(std::move(retained_device)), false);
+                state->create_device(id,
+                                     pqrs::not_null_shared_ptr_t<device_state>(std::move(retained_device)),
+                                     false);
               }
             }
           },
@@ -339,7 +360,8 @@ private:
           [weak = weak_from_this(), id, device = pqrs::make_weak(device)] {
             if (auto state = weak.lock()) {
               if (auto retained_device = device.lock()) {
-                state->notify_device_matched(id, *retained_device);
+                state->notify_device_matched(id,
+                                             *retained_device);
               }
             }
           });
@@ -351,7 +373,8 @@ private:
       device.matched = true;
       notifications_->deliver([&](const auto& callbacks) {
         if (callbacks.device_matched) {
-          callbacks.device_matched(registry_entry_id, device.device);
+          callbacks.device_matched(registry_entry_id,
+                                   device.device);
         }
       });
     }
@@ -359,7 +382,8 @@ private:
     void notify_error(const std::string& message, kern_return result) {
       notifications_->deliver([&](const auto& callbacks) {
         if (callbacks.error_occurred) {
-          callbacks.error_occurred(message, result);
+          callbacks.error_occurred(message,
+                                   result);
         }
       });
     }
@@ -380,19 +404,25 @@ private:
             .dispatcher = weak_dispatcher_,
             .matching_dictionary = *matching_dictionaries_[index],
             .handlers = {
-                .service_matched = [weak_state, index](auto id, const auto& service) {
+                .service_matched = [weak_state, index](auto id,
+                                                       const auto& service) {
                   if (auto state = weak_state.lock()) {
-                    state->service_matched(index, id, service);
+                    state->service_matched(index,
+                                           id,
+                                           service);
                   }
                 },
                 .service_terminated = [weak_state, index](auto id) {
                   if (auto state = weak_state.lock()) {
-                    state->service_terminated(index, id);
+                    state->service_terminated(index,
+                                              id);
                   }
                 },
-                .error_occurred = [weak_state](const auto& message, auto result) {
+                .error_occurred = [weak_state](const auto& message,
+                                               auto result) {
                   if (auto state = weak_state.lock()) {
-                    state->notify_error(message, result);
+                    state->notify_error(message,
+                                        result);
                   }
                 },
             },
@@ -428,7 +458,8 @@ inline iokit_hid_manager::iokit_hid_manager(std::weak_ptr<dispatcher::dispatcher
     : dispatcher_client(weak_dispatcher),
       matching_dictionaries_(std::move(matching_dictionaries)),
       notifications_(std::make_shared<notification_state>(std::move(callbacks))),
-      callback_state_(std::make_shared<callback_state>(weak_dispatcher, notifications_)) {
+      callback_state_(std::make_shared<callback_state>(weak_dispatcher,
+                                                       notifications_)) {
   dispatcher_client_constructor_exception_guard_.initialize();
 }
 

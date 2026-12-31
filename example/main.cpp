@@ -13,8 +13,12 @@ int main() {
   // synchronously so shutdown can use locks and condition variables.
   sigset_t signals;
   sigemptyset(&signals);
-  sigaddset(&signals, SIGINT);
-  if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
+  sigaddset(&signals,
+            SIGINT);
+  if (const auto error = pthread_sigmask(SIG_BLOCK,
+                                         &signals,
+                                         nullptr);
+      error != 0) {
     std::cerr << "pthread_sigmask failed: " << std::strerror(error) << std::endl;
     return EXIT_FAILURE;
   }
@@ -43,7 +47,8 @@ int main() {
   };
 
   pqrs::osx::iokit_hid_manager::handlers callbacks{
-      .device_matched = [](auto registry_entry_id, const auto& device_ptr) {
+      .device_matched = [](auto registry_entry_id,
+                           const auto& device_ptr) {
         std::cout << "device_matched registry_entry_id:" << registry_entry_id << std::endl;
 
         if (device_ptr) {
@@ -61,7 +66,8 @@ int main() {
       .device_terminated = [](auto registry_entry_id) {
         std::cout << "device_terminated registry_entry_id:" << registry_entry_id << std::endl;
       },
-      .error_occurred = [](const auto& message, auto result) {
+      .error_occurred = [](const auto& message,
+                           auto result) {
         std::cerr << "error_occurred " << message << " " << result << std::endl;
       },
   };
@@ -85,7 +91,8 @@ int main() {
   // ============================================================
 
   int received_signal = 0;
-  const auto wait_error = sigwait(&signals, &received_signal);
+  const auto wait_error = sigwait(&signals,
+                                  &received_signal);
   if (wait_error != 0) {
     std::cerr << "sigwait failed: " << std::strerror(wait_error) << std::endl;
   }
