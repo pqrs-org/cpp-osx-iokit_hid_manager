@@ -126,7 +126,8 @@ public:
 private:
   void begin_initialize() noexcept {
     // Reject reuse without disarming the destructor's detach fallback.
-    if (std::exchange(initialization_started_, true)) {
+    if (std::exchange(initialization_started_,
+                      true)) {
       std::abort();
     }
   }

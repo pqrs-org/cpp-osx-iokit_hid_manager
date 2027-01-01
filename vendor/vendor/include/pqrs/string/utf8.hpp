@@ -24,17 +24,20 @@ namespace pqrs::string {
   std::uint32_t pending_lead_surrogate = 0;
   auto flush_pending_lead_surrogate = [&] {
     if (pending_lead_surrogate != 0) {
-      impl::append_utf8_code_point(result, replacement_character);
+      impl::append_utf8_code_point(result,
+                                   replacement_character);
       pending_lead_surrogate = 0;
     }
   };
 
   std::size_t position = 0;
   while (position < s.size()) {
-    const auto sequence = impl::inspect_cesu8_sequence(s, position);
+    const auto sequence = impl::inspect_cesu8_sequence(s,
+                                                       position);
     if (!sequence.valid) {
       flush_pending_lead_surrogate();
-      impl::append_utf8_code_point(result, replacement_character);
+      impl::append_utf8_code_point(result,
+                                   replacement_character);
       position += sequence.length;
       continue;
     }
@@ -54,11 +57,13 @@ namespace pqrs::string {
                 (code_point - trail_surrogate_min));
         pending_lead_surrogate = 0;
       } else {
-        impl::append_utf8_code_point(result, replacement_character);
+        impl::append_utf8_code_point(result,
+                                     replacement_character);
       }
     } else {
       flush_pending_lead_surrogate();
-      impl::append_utf8_code_point(result, code_point);
+      impl::append_utf8_code_point(result,
+                                   code_point);
     }
   }
 
@@ -75,7 +80,8 @@ namespace pqrs::string {
   std::size_t position = 0;
   std::size_t valid_sequence_start = 0;
   while (position < s.size()) {
-    const auto sequence = impl::inspect_utf8_sequence(s, position);
+    const auto sequence = impl::inspect_utf8_sequence(s,
+                                                      position);
     if (sequence.valid) {
       position += sequence.length;
       continue;

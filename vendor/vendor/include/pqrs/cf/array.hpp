@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::cf::array v2.1.0
+// pqrs::cf::array v2.2.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -25,7 +25,8 @@ namespace pqrs::cf {
 template <typename T>
 [[nodiscard]] inline T get_cf_array_value(CFArrayRef array, CFIndex index) noexcept {
   if (array && index >= 0 && index < CFArrayGetCount(array)) {
-    return static_cast<T>(const_cast<void*>(CFArrayGetValueAtIndex(array, index)));
+    return static_cast<T>(const_cast<void*>(CFArrayGetValueAtIndex(array,
+                                                                   index)));
   }
   return nullptr;
 }

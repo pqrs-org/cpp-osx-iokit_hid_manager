@@ -57,7 +57,8 @@ inline void trim(std::string& s) {
 inline void trim_invalid_right(std::string& s) {
   auto pos = impl::find_invalid_utf8(s);
   if (pos != std::string::npos) {
-    s = s.substr(0, pos);
+    s = s.substr(0,
+                 pos);
   }
 }
 

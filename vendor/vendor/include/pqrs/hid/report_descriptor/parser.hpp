@@ -298,7 +298,8 @@ struct extents final {
   if (report_size == 0) {
     return logical_extents.minimum == 0 &&
            logical_extents.maximum == 0 &&
-           !has_flag(flags, report_field_flag::null_state);
+           !has_flag(flags,
+                     report_field_flag::null_state);
   }
 
   // HID fields are signed when either logical bound is negative. The parsed
@@ -318,7 +319,8 @@ struct extents final {
     }
   }
 
-  if (has_flag(flags, report_field_flag::null_state)) {
+  if (has_flag(flags,
+               report_field_flag::null_state)) {
     // Null State needs at least one representable value outside the declared
     // logical range. Extents are 32-bit, so fields wider than 32 bits have room.
     if (report_size <= 32) {
@@ -346,7 +348,8 @@ struct extents final {
   // Only the starting bit within a byte affects how many bytes an element
   // spans. Its sequence repeats within eight elements for every Report Size.
   auto start_bit = static_cast<uint32_t>(bit_offset % 8);
-  auto iterations = std::min(report_count, uint32_t{8});
+  auto iterations = std::min(report_count,
+                             uint32_t{8});
   for (uint32_t i = 0; i < iterations; ++i) {
     if (start_bit + report_size > 32) {
       return false;
@@ -435,8 +438,10 @@ struct report_offset_key final {
     return false;
   }
 
-  auto resolved_minimum = make_usage_pair(*minimum, global_usage_page);
-  auto resolved_maximum = make_usage_pair(*maximum, global_usage_page);
+  auto resolved_minimum = make_usage_pair(*minimum,
+                                          global_usage_page);
+  auto resolved_maximum = make_usage_pair(*maximum,
+                                          global_usage_page);
   return resolved_minimum.get_usage_page() == resolved_maximum.get_usage_page() &&
          resolved_minimum.get_usage() <= resolved_maximum.get_usage();
 }
@@ -483,7 +488,8 @@ struct report_offset_key final {
   // Short Usage items are intentionally resolved here rather than when read.
   // HID binds them to the last Usage Page in effect at the following Main item.
   for (const auto& usage : local.usages) {
-    auto resolved = make_usage_pair(usage, global_usage_page);
+    auto resolved = make_usage_pair(usage,
+                                    global_usage_page);
     result.usages.push_back(resolved);
     result.usage_sets.emplace_back(std::vector<usage_pair>{resolved},
                                    std::nullopt,
@@ -493,7 +499,8 @@ struct report_offset_key final {
   for (const auto& set : local.delimiter_usage_sets) {
     std::vector<usage_pair> resolved_usages;
     for (const auto& usage : set.usages) {
-      resolved_usages.push_back(make_usage_pair(usage, global_usage_page));
+      resolved_usages.push_back(make_usage_pair(usage,
+                                                global_usage_page));
     }
 
     std::optional<usage_pair> resolved_minimum;
@@ -586,10 +593,12 @@ struct report_offset_key final {
   auto report_validation_failure = [&](parse_error_code code,
                                        size_t byte_offset) -> std::optional<parse_error> {
     if (mode == validation_mode::strict) {
-      return parse_error(code, byte_offset);
+      return parse_error(code,
+                         byte_offset);
     }
 
-    diagnostics.emplace_back(code, byte_offset);
+    diagnostics.emplace_back(code,
+                             byte_offset);
     return std::nullopt;
   };
 
@@ -639,7 +648,8 @@ struct report_offset_key final {
                                          item_offset));
     }
 
-    auto data = bytes.subspan(offset, data_size);
+    auto data = bytes.subspan(offset,
+                              data_size);
     offset += data_size;
 
     auto unsigned_value = impl::make_unsigned_value(data);
@@ -656,7 +666,8 @@ struct report_offset_key final {
                                              item_offset));
         }
 
-        if (!impl::valid_usage_ranges(local, global.usage_page)) {
+        if (!impl::valid_usage_ranges(local,
+                                      global.usage_page)) {
           if (auto error = report_validation_failure(
                   parse_error_code::invalid_usage_range,
                   item_offset)) {
@@ -818,7 +829,8 @@ struct report_offset_key final {
 
           // Arrays use values as indices into one usage list, so alternative
           // usages grouped by Delimiter are only meaningful for Variable items.
-          if (!has_flag(flags, report_field_flag::variable) &&
+          if (!has_flag(flags,
+                        report_field_flag::variable) &&
               !local.delimiter_usage_sets.empty()) {
             if (auto error = report_validation_failure(
                     parse_error_code::invalid_delimiter,
@@ -859,7 +871,8 @@ struct report_offset_key final {
 
           // Constant fields without a Usage are padding. Data fields require a
           // Usage (an explicit item, range, or delimited set) to define meaning.
-          if (!has_flag(flags, report_field_flag::constant) &&
+          if (!has_flag(flags,
+                        report_field_flag::constant) &&
               !impl::has_usage(local)) {
             if (auto error = report_validation_failure(
                     parse_error_code::missing_usage,
@@ -902,7 +915,8 @@ struct report_offset_key final {
             }
           }
 
-          if (has_flag(flags, report_field_flag::buffered_bytes) &&
+          if (has_flag(flags,
+                       report_field_flag::buffered_bytes) &&
               (bit_offset % 8 != 0 || field_size % 8 != 0)) {
             // Buffered Bytes represents a byte stream, so both ends of its
             // report field must fall on byte boundaries.
@@ -1085,25 +1099,31 @@ struct report_offset_key final {
         switch (static_cast<impl::local_item_tag>(item_tag)) {
           case impl::local_item_tag::usage:
             if (local.delimiter_open) {
-              local.delimiter_usage_sets.back().usages.push_back({unsigned_value, data_size});
+              local.delimiter_usage_sets.back().usages.push_back({unsigned_value,
+                                                                  data_size});
             } else {
-              local.usages.push_back({unsigned_value, data_size});
+              local.usages.push_back({unsigned_value,
+                                      data_size});
             }
             break;
           case impl::local_item_tag::usage_minimum:
             if (local.delimiter_open) {
               local.delimiter_usage_sets.back().usage_minimum =
-                  impl::local_usage{unsigned_value, data_size};
+                  impl::local_usage{unsigned_value,
+                                    data_size};
             } else {
-              local.usage_minimum = impl::local_usage{unsigned_value, data_size};
+              local.usage_minimum = impl::local_usage{unsigned_value,
+                                                      data_size};
             }
             break;
           case impl::local_item_tag::usage_maximum:
             if (local.delimiter_open) {
               local.delimiter_usage_sets.back().usage_maximum =
-                  impl::local_usage{unsigned_value, data_size};
+                  impl::local_usage{unsigned_value,
+                                    data_size};
             } else {
-              local.usage_maximum = impl::local_usage{unsigned_value, data_size};
+              local.usage_maximum = impl::local_usage{unsigned_value,
+                                                      data_size};
             }
             break;
           case impl::local_item_tag::designator_index:

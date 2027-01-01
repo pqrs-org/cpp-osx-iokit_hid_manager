@@ -44,7 +44,8 @@ public:
     return client_.enqueue_to_dispatcher([this, function = std::move(function), when] mutable {
       // Release the old callback after updating state and scheduling the new one.
       // Its captures may destroy the owner.
-      auto previous_function = std::exchange(function_, std::move(function));
+      auto previous_function = std::exchange(function_,
+                                             std::move(function));
       auto generation = ++generation_;
 
       auto scheduled = client_.enqueue_to_dispatcher(
@@ -54,14 +55,16 @@ public:
             }
 
             // The callback may destroy the owner. Do not access members after it.
-            auto function = std::exchange(function_, nullptr);
+            auto function = std::exchange(function_,
+                                          nullptr);
             function();
           },
           when);
       if (!scheduled) {
         // Detach can reject the delayed callback after accepting this update.
         // Release its captures even if no deadline will be reached.
-        auto rejected_function = std::exchange(function_, nullptr);
+        auto rejected_function = std::exchange(function_,
+                                               nullptr);
       }
     });
   }
@@ -72,7 +75,8 @@ public:
       return enqueue_cancel();
     }
 
-    return debounce_at(std::move(function), client_.when_now() + delay);
+    return debounce_at(std::move(function),
+                       client_.when_now() + delay);
   }
 
   void cancel() {
@@ -82,7 +86,8 @@ public:
 private:
   bool enqueue_cancel() {
     return client_.enqueue_to_dispatcher([this] {
-      auto previous_function = std::exchange(function_, nullptr);
+      auto previous_function = std::exchange(function_,
+                                             nullptr);
       ++generation_;
     });
   }

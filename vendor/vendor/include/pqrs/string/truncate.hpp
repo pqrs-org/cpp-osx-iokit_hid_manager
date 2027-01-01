@@ -20,10 +20,12 @@ namespace pqrs::string {
 
   if (valid_string.length() <= length ||
       length <= placeholder.length()) {
-    return trim_invalid_right_copy(valid_string.substr(0, length));
+    return trim_invalid_right_copy(valid_string.substr(0,
+                                                       length));
 
   } else {
-    auto result = trim_invalid_right_copy(valid_string.substr(0, length - placeholder.length()));
+    auto result = trim_invalid_right_copy(valid_string.substr(0,
+                                                              length - placeholder.length()));
     result += placeholder;
     return result;
   }

@@ -29,7 +29,9 @@ public:
   bool enqueue_to_dispatcher(std::function<void()> function,
                              time_point when = dispatcher::when_immediately()) const {
     if (auto d = weak_dispatcher_.lock()) {
-      return d->enqueue(object_id_, std::move(function), when);
+      return d->enqueue(object_id_,
+                        std::move(function),
+                        when);
     }
 
     return false;
@@ -84,7 +86,8 @@ protected:
   // if the client was never registered or was already detached.
   void detach_from_dispatcher(std::function<void()> function) const {
     if (auto d = weak_dispatcher_.lock()) {
-      d->detach(object_id_, std::move(function));
+      d->detach(object_id_,
+                std::move(function));
     }
   }
 

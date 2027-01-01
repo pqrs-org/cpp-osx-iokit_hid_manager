@@ -10,7 +10,9 @@
 namespace pqrs::cf::impl {
 template <typename T>
 [[nodiscard]] inline cf_ptr<CFNumberRef> make_cf_number(T value, CFNumberType type) noexcept {
-  return adopt_cf_ptr(CFNumberCreate(kCFAllocatorDefault, type, &value));
+  return adopt_cf_ptr(CFNumberCreate(kCFAllocatorDefault,
+                                     type,
+                                     &value));
 }
 
 template <typename T>
@@ -24,7 +26,9 @@ template <typename T>
   }
 
   T result;
-  if (CFNumberGetValue(static_cast<CFNumberRef>(value), type, &result)) {
+  if (CFNumberGetValue(static_cast<CFNumberRef>(value),
+                       type,
+                       &result)) {
     return result;
   }
 

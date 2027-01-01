@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::osx::iokit_service_monitor v12.0.0
+// pqrs::osx::iokit_service_monitor v12.2.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -27,9 +27,11 @@ class iokit_service_monitor final {
   struct dispatcher_state;
 
 public:
-  using service_matched_handler = std::function<void(iokit_registry_entry_id::value_t, iokit_object_ptr)>;
+  using service_matched_handler = std::function<void(iokit_registry_entry_id::value_t,
+                                                     iokit_object_ptr)>;
   using service_terminated_handler = std::function<void(iokit_registry_entry_id::value_t)>;
-  using error_handler = std::function<void(const std::string&, kern_return)>;
+  using error_handler = std::function<void(const std::string&,
+                                           kern_return)>;
 
   struct handlers final {
     service_matched_handler service_matched{};

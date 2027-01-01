@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::json v2.0.0
+// pqrs::json v2.1.0
 
 // (C) Copyright Takayama Fumihiko 2019.
 // Distributed under the Boost Software License, Version 1.0.
@@ -48,7 +48,9 @@ template <impl::supported_json Json>
   };
 
   // Count the current value, including containers. Depth is per branch.
-  const auto fits = [&](auto&& visit, const Json& value, size_t depth_left) -> bool {
+  const auto fits = [&](auto&& visit,
+                        const Json& value,
+                        size_t depth_left) -> bool {
     if (values_left == 0 || depth_left == 0) {
       return false;
     }
@@ -68,7 +70,9 @@ template <impl::supported_json Json>
         if (value.is_object() && !consume_bytes(it.key().size())) {
           return false;
         }
-        if (!visit(visit, *it, depth_left - 1)) {
+        if (!visit(visit,
+                   *it,
+                   depth_left - 1)) {
           return false;
         }
       }
@@ -78,11 +82,17 @@ template <impl::supported_json Json>
   };
 
   // Skip serialization if any limit is exceeded. The root counts as level one.
-  if (!fits(fits, json, 64)) {
+  if (!fits(fits,
+            json,
+            64)) {
     return std::string(json.type_name()) + " (value omitted)";
   }
 
-  return string::truncate(json.dump(-1, ' ', false, Json::error_handler_t::replace), 256);
+  return string::truncate(json.dump(-1,
+                                    ' ',
+                                    false,
+                                    Json::error_handler_t::replace),
+                          256);
 }
 
 [[nodiscard]] inline std::string dump_for_error_message(const nlohmann::json& json) {
@@ -99,7 +109,8 @@ inline void requires_array(const Json& json, const std::string& error_message_na
 }
 
 inline void requires_array(const nlohmann::json& json, const std::string& error_message_name) {
-  requires_array<nlohmann::json>(json, error_message_name);
+  requires_array<nlohmann::json>(json,
+                                 error_message_name);
 }
 
 template <impl::supported_json Json>
@@ -112,7 +123,8 @@ inline void requires_boolean(const Json& json, const std::string& error_message_
 }
 
 inline void requires_boolean(const nlohmann::json& json, const std::string& error_message_name) {
-  requires_boolean<nlohmann::json>(json, error_message_name);
+  requires_boolean<nlohmann::json>(json,
+                                   error_message_name);
 }
 
 template <impl::supported_json Json>
@@ -125,7 +137,8 @@ inline void requires_number(const Json& json, const std::string& error_message_n
 }
 
 inline void requires_number(const nlohmann::json& json, const std::string& error_message_name) {
-  requires_number<nlohmann::json>(json, error_message_name);
+  requires_number<nlohmann::json>(json,
+                                  error_message_name);
 }
 
 // nlohmann::json::get<T>() can throw on a type mismatch, but it casts numbers
@@ -136,7 +149,8 @@ inline void requires_number(const nlohmann::json& json, const std::string& error
 template <typename T, impl::supported_json Json>
   requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
 [[nodiscard]] inline T get_checked_integer(const Json& json, const std::string& error_message_name) {
-  requires_number(json, error_message_name);
+  requires_number(json,
+                  error_message_name);
 
   // Compare against signed or unsigned integer bounds even when T is a
   // character type, which the standard comparison helpers do not accept.
@@ -144,7 +158,10 @@ template <typename T, impl::supported_json Json>
   constexpr auto minimum = static_cast<bound_type>(std::numeric_limits<T>::lowest());
   constexpr auto maximum = static_cast<bound_type>(std::numeric_limits<T>::max());
   const auto in_range = [](auto value) {
-    return !std::cmp_less(value, minimum) && !std::cmp_greater(value, maximum);
+    return !std::cmp_less(value,
+                          minimum) &&
+           !std::cmp_greater(value,
+                             maximum);
   };
 
   if (auto value = json.template get_ptr<const typename Json::number_unsigned_t*>()) {
@@ -158,7 +175,8 @@ template <typename T, impl::supported_json Json>
   } else if (auto value = json.template get_ptr<const typename Json::number_float_t*>()) {
     // Compare with the exact exclusive upper bound. Converting INT64_MAX
     // or UINT64_MAX to double rounds to a value outside the integer range.
-    const auto upper = std::ldexp(1.0, std::numeric_limits<T>::digits);
+    const auto upper = std::ldexp(1.0,
+                                  std::numeric_limits<T>::digits);
     const auto lower = std::numeric_limits<T>::is_signed ? -upper : 0.0;
     const auto truncated = std::trunc(*value);
     if (truncated >= lower && truncated < upper) {
@@ -172,7 +190,8 @@ template <typename T, impl::supported_json Json>
 template <typename T>
   requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
 [[nodiscard]] inline T get_checked_integer(const nlohmann::json& json, const std::string& error_message_name) {
-  return get_checked_integer<T, nlohmann::json>(json, error_message_name);
+  return get_checked_integer<T, nlohmann::json>(json,
+                                                error_message_name);
 }
 
 template <impl::supported_json Json>
@@ -185,7 +204,8 @@ inline void requires_object(const Json& json, const std::string& error_message_n
 }
 
 inline void requires_object(const nlohmann::json& json, const std::string& error_message_name) {
-  requires_object<nlohmann::json>(json, error_message_name);
+  requires_object<nlohmann::json>(json,
+                                  error_message_name);
 }
 
 template <impl::supported_json Json>
@@ -198,6 +218,7 @@ inline void requires_string(const Json& json, const std::string& error_message_n
 }
 
 inline void requires_string(const nlohmann::json& json, const std::string& error_message_name) {
-  requires_string<nlohmann::json>(json, error_message_name);
+  requires_string<nlohmann::json>(json,
+                                  error_message_name);
 }
 } // namespace pqrs::json

@@ -54,8 +54,10 @@ template <>
 struct hash<pqrs::hid::usage_pair> {
   [[nodiscard]] size_t operator()(const pqrs::hid::usage_pair& pair) const {
     size_t h = 0;
-    pqrs::hash::combine(h, type_safe::get(pair.get_usage_page()));
-    pqrs::hash::combine(h, type_safe::get(pair.get_usage()));
+    pqrs::hash::combine(h,
+                        type_safe::get(pair.get_usage_page()));
+    pqrs::hash::combine(h,
+                        type_safe::get(pair.get_usage()));
     return h;
   }
 };

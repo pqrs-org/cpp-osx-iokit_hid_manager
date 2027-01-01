@@ -178,7 +178,8 @@ private:
   // Returns false if the ID is no longer attached. That result does not wait
   // for another detach of the same ID or for its running callback to finish.
   bool detach(const detail::object_id& object_id) {
-    return detach_impl(object_id, nullptr);
+    return detach_impl(object_id,
+                       nullptr);
   }
 
   bool detach_impl(const detail::object_id& object_id,
@@ -243,7 +244,8 @@ private:
     }
 
     cleanup_detach_reservation reservation(*this);
-    if (!detach_impl(object_id, &reservation)) {
+    if (!detach_impl(object_id,
+                     &reservation)) {
       return false;
     }
 
@@ -315,7 +317,9 @@ private:
         return false;
       }
 
-      new_entry = std::make_unique<entry>(id, std::move(function), when);
+      new_entry = std::make_unique<entry>(id,
+                                          std::move(function),
+                                          when);
       auto it = std::ranges::upper_bound(
           queue_,
           when,
@@ -323,7 +327,8 @@ private:
           [](const auto& e) {
             return e->when;
           });
-      queue_.insert(it, std::move(new_entry));
+      queue_.insert(it,
+                    std::move(new_entry));
     }
 
     cv_.notify_all();
@@ -359,7 +364,8 @@ private:
           lock.unlock();
           auto now = when_immediately();
           if (auto s = lock_weak_time_source()) {
-            now = std::max(now, s->now());
+            now = std::max(now,
+                           s->now());
           }
           lock.lock();
 
@@ -371,7 +377,8 @@ private:
           }
           auto when = queue_.front()->when;
           if (now < when) {
-            cv_.wait_for(lock, when - now);
+            cv_.wait_for(lock,
+                         when - now);
             continue;
           }
           e = std::move(queue_.front());
@@ -410,7 +417,8 @@ private:
         auto state = std::make_shared<std::atomic<wrapper_call_state>>(wrapper_call_state::not_called);
         const auto checked_call_function = [state, &call_function] {
           auto expected = wrapper_call_state::not_called;
-          if (!state->compare_exchange_strong(expected, wrapper_call_state::running)) {
+          if (!state->compare_exchange_strong(expected,
+                                              wrapper_call_state::running)) {
             abort();
           }
 

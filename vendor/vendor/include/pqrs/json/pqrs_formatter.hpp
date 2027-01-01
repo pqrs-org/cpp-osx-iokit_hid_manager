@@ -81,7 +81,8 @@ inline void check_depth(const T& json, size_t remaining) {
   }
   if (json.is_structured()) {
     for (const auto& child : json) {
-      check_depth(child, remaining - 1);
+      check_depth(child,
+                  remaining - 1);
     }
   }
 }
@@ -154,7 +155,9 @@ inline void format(std::ostringstream& ss,
                    const typename T::string_t* parent_object_key,
                    int indent_level) {
   if (json.is_object()) {
-    if (!multi_line(json, options, parent_object_key)) {
+    if (!multi_line(json,
+                    options,
+                    parent_object_key)) {
       //
       // Single-line object
       //
@@ -215,7 +218,9 @@ inline void format(std::ostringstream& ss,
       ss << '}';
     }
   } else if (json.is_array()) {
-    if (!multi_line(json, options, parent_object_key)) {
+    if (!multi_line(json,
+                    options,
+                    parent_object_key)) {
       //
       // Single-line array
       //
@@ -284,11 +289,16 @@ inline void format(std::ostringstream& ss,
 template <typename T>
 [[nodiscard]] inline std::string format(const T& json,
                                         const options& options) {
-  impl::check_depth(json, 128);
+  impl::check_depth(json,
+                    128);
   std::ostringstream ss;
   // A write failure must not return partial JSON to the caller.
   ss.exceptions(std::ios_base::badbit | std::ios_base::failbit);
-  impl::format(ss, json, options, nullptr, 0);
+  impl::format(ss,
+               json,
+               options,
+               nullptr,
+               0);
   return std::move(ss).str();
 }
 

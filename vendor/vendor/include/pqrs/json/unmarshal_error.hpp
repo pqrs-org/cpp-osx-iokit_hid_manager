@@ -10,7 +10,8 @@
 namespace pqrs::json {
 class unmarshal_error : public std::runtime_error {
 public:
-  explicit unmarshal_error(const std::string& message) : std::runtime_error(message) {
+  explicit unmarshal_error(const std::string& message)
+      : std::runtime_error(message) {
   }
 };
 } // namespace pqrs::json

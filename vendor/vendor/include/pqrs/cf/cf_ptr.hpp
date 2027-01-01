@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::cf::cf_ptr v2.4.0
+// pqrs::cf::cf_ptr v2.5.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -21,7 +21,8 @@ class cf_ptr final {
 public:
   cf_ptr() noexcept = default;
 
-  cf_ptr(T _Nullable p) noexcept : p_(p) {
+  cf_ptr(T _Nullable p) noexcept
+      : p_(p) {
     if (p_) {
       CFRetain(p_);
     }
@@ -46,13 +47,16 @@ public:
     return *this;
   }
 
-  cf_ptr(cf_ptr&& other) noexcept : p_(std::exchange(other.p_, nullptr)) {
+  cf_ptr(cf_ptr&& other) noexcept
+      : p_(std::exchange(other.p_,
+                         nullptr)) {
   }
 
   cf_ptr& operator=(cf_ptr&& other) noexcept {
     if (this != &other) {
       reset();
-      p_ = std::exchange(other.p_, nullptr);
+      p_ = std::exchange(other.p_,
+                         nullptr);
     }
 
     return *this;
@@ -93,7 +97,8 @@ private:
   struct adopt_tag final {
   };
 
-  cf_ptr(T _Nullable p, adopt_tag) noexcept : p_(p) {
+  cf_ptr(T _Nullable p, adopt_tag) noexcept
+      : p_(p) {
   }
 
   template <typename U>
@@ -104,7 +109,8 @@ private:
 
 template <typename T>
 cf_ptr<T> adopt_cf_ptr(T _Nullable p) noexcept {
-  return cf_ptr<T>(p, typename cf_ptr<T>::adopt_tag{});
+  return cf_ptr<T>(p,
+                   typename cf_ptr<T>::adopt_tag{});
 }
 
 template <typename T, typename U>
@@ -117,6 +123,7 @@ bool equal(const cf_ptr<T>& a, const cf_ptr<U>& b) noexcept {
     return false;
   }
 
-  return CFEqual(a.get(), b.get());
+  return CFEqual(a.get(),
+                 b.get());
 }
 } // namespace pqrs::cf

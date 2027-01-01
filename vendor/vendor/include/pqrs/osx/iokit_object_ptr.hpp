@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::osx::iokit_object_ptr v3.2.0
+// pqrs::osx::iokit_object_ptr v3.3.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -33,7 +33,8 @@ public:
   }
 
   iokit_object_ptr(iokit_object_ptr&& other) noexcept
-      : p_(std::exchange(other.p_, IO_OBJECT_NULL)) {
+      : p_(std::exchange(other.p_,
+                         IO_OBJECT_NULL)) {
   }
 
   iokit_object_ptr& operator=(const iokit_object_ptr& other) noexcept {
@@ -48,7 +49,8 @@ public:
   iokit_object_ptr& operator=(iokit_object_ptr&& other) noexcept {
     if (this != &other) {
       reset();
-      p_ = std::exchange(other.p_, IO_OBJECT_NULL);
+      p_ = std::exchange(other.p_,
+                         IO_OBJECT_NULL);
     }
 
     return *this;
@@ -78,7 +80,8 @@ public:
   }
 
   void swap(iokit_object_ptr& other) noexcept {
-    std::swap(p_, other.p_);
+    std::swap(p_,
+              other.p_);
   }
 
   //
@@ -103,7 +106,8 @@ public:
 
   [[nodiscard]] bool conforms_to(const io_name_t class_name) const noexcept {
     if (p_) {
-      return IOObjectConformsTo(p_, class_name);
+      return IOObjectConformsTo(p_,
+                                class_name);
     }
 
     return false;
@@ -112,7 +116,8 @@ public:
   [[nodiscard]] std::optional<std::string> class_name() const {
     if (p_) {
       io_name_t name;
-      kern_return r = IOObjectGetClass(p_, name);
+      kern_return r = IOObjectGetClass(p_,
+                                       name);
       if (r) {
         return name;
       }
@@ -151,6 +156,7 @@ private:
 };
 
 [[nodiscard]] inline iokit_object_ptr adopt_iokit_object_ptr(io_object_t p) noexcept {
-  return iokit_object_ptr(p, iokit_object_ptr::adopt_tag{});
+  return iokit_object_ptr(p,
+                          iokit_object_ptr::adopt_tag{});
 }
 } // namespace pqrs::osx

@@ -43,11 +43,13 @@ public:
 
     enabled_ = client_.enqueue_to_dispatcher([this, function = std::move(function), interval] mutable {
       // The old callback can own the timer. Release it after the update.
-      auto previous_function = std::exchange(function_, std::move(function));
+      auto previous_function = std::exchange(function_,
+                                             std::move(function));
       ++current_function_id_;
       interval_ = interval;
 
-      call_function(current_function_id_, callback_kind::initial);
+      call_function(current_function_id_,
+                    callback_kind::initial);
     });
   }
 
@@ -56,7 +58,8 @@ public:
 
     client_.enqueue_to_dispatcher([this] {
       // The old callback can own the timer. Release it after the update.
-      auto previous_function = std::exchange(function_, nullptr);
+      auto previous_function = std::exchange(function_,
+                                             nullptr);
       ++current_function_id_;
       interval_ = duration::zero();
     });
@@ -128,7 +131,8 @@ private:
   bool enqueue(int function_id) {
     return client_.enqueue_to_dispatcher(
         [this, function_id] {
-          call_function(function_id, callback_kind::periodic);
+          call_function(function_id,
+                        callback_kind::periodic);
         },
         client_.when_now() + interval_);
   }

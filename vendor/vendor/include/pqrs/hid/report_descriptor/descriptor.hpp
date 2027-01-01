@@ -177,7 +177,8 @@ public:
   }
 
   [[nodiscard]] bool has_flag(report_field_flag flag) const noexcept {
-    return report_descriptor::has_flag(flags_, flag);
+    return report_descriptor::has_flag(flags_,
+                                       flag);
   }
 
   [[nodiscard]] usage_page::value_t get_usage_page() const noexcept {

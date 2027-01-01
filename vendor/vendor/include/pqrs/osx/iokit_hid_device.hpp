@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::osx::iokit_hid_device v5.2.0
+// pqrs::osx::iokit_hid_device v5.3.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -173,9 +173,12 @@ public:
       // We should treat them as independent entries.
       // (== We should not combine them into one entry.)
 
-      if (auto elements = cf::adopt_cf_ptr(IOHIDDeviceCopyMatchingElements(*device_, nullptr, kIOHIDOptionsTypeNone))) {
+      if (auto elements = cf::adopt_cf_ptr(IOHIDDeviceCopyMatchingElements(*device_,
+                                                                           nullptr,
+                                                                           kIOHIDOptionsTypeNone))) {
         for (CFIndex i = 0; i < CFArrayGetCount(*elements); ++i) {
-          auto e = cf::get_cf_array_value<IOHIDElementRef>(*elements, i);
+          auto e = cf::get_cf_array_value<IOHIDElementRef>(*elements,
+                                                           i);
           if (e) {
             result.emplace_back(e);
           }
@@ -190,7 +193,10 @@ public:
     cf::cf_ptr<IOHIDQueueRef> result;
 
     if (device_) {
-      result = cf::adopt_cf_ptr(IOHIDQueueCreate(kCFAllocatorDefault, *device_, depth, kIOHIDOptionsTypeNone));
+      result = cf::adopt_cf_ptr(IOHIDQueueCreate(kCFAllocatorDefault,
+                                                 *device_,
+                                                 depth,
+                                                 kIOHIDOptionsTypeNone));
     }
 
     return result;

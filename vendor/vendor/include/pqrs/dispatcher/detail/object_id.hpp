@@ -22,7 +22,8 @@ public:
   object_id& operator=(object_id&&) = delete;
 
   object_id(object_id&& other) noexcept
-      : value_(std::exchange(other.value_, 0)) {
+      : value_(std::exchange(other.value_,
+                             0)) {
   }
 
   ~object_id() {

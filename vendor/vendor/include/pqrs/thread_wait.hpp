@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::thread_wait v2.2.0
+// pqrs::thread_wait v2.3.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -62,7 +62,8 @@ public:
   void notify() noexcept {
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      notify_.store(true, std::memory_order_release);
+      notify_.store(true,
+                    std::memory_order_release);
     }
 
     condition_variable_.notify_all();

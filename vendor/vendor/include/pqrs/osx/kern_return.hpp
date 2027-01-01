@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::osx::kern_return v1.2.0
+// pqrs::osx::kern_return v1.3.0
 
 // (C) Copyright Takayama Fumihiko 2020.
 // Distributed under the Boost Software License, Version 1.0.
@@ -14,7 +14,8 @@
 namespace pqrs::osx {
 class kern_return final {
 public:
-  kern_return(kern_return_t kr) noexcept : kr_(kr) {
+  kern_return(kern_return_t kr) noexcept
+      : kr_(kr) {
   }
 
   [[nodiscard]] kern_return_t get() const noexcept {

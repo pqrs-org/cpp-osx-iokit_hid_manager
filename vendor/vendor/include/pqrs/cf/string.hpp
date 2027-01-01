@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::cf::string v2.2.0
+// pqrs::cf::string v2.3.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -15,14 +15,20 @@ namespace pqrs::cf {
 
 [[nodiscard]] inline std::optional<std::string> make_string(CFStringRef value) {
   if (value) {
-    if (auto p = CFStringGetCStringPtr(value, kCFStringEncodingUTF8)) {
+    if (auto p = CFStringGetCStringPtr(value,
+                                       kCFStringEncodingUTF8)) {
       return p;
     } else {
       // When cf_string contains unicode character such as `こんにちは`.
       auto length = CFStringGetLength(value);
-      auto max_size = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
+      auto max_size = CFStringGetMaximumSizeForEncoding(length,
+                                                        kCFStringEncodingUTF8) +
+                      1;
       std::vector<char> buffer(max_size);
-      if (CFStringGetCString(value, buffer.data(), max_size, kCFStringEncodingUTF8)) {
+      if (CFStringGetCString(value,
+                             buffer.data(),
+                             max_size,
+                             kCFStringEncodingUTF8)) {
         return buffer.data();
       }
     }
